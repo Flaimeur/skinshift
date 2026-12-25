@@ -458,6 +458,9 @@ def retarget_asset(data: bytes, src: Mesh, dst: Mesh) -> tuple[bytes, list[str]]
 
 # --------------------------------------------------------------------------- pipeline
 
+PATCH_SKIN_BP = False
+
+
 def patch_skin_bp(uasset: bytes, uexp: bytes, hero: str, skin: str) -> tuple[bytes, list[str]]:
     """Clear the per-slot material overrides a skin blueprint (ShowBP / ChildBP) forces on the skin's own mesh.
 
@@ -611,6 +614,10 @@ def run(retoc: Retoc, paks: str, mod: ModInfo, pairs: list[tuple[Mesh, Mesh]], i
         hero = pairs[0][1].hero
         bps = [f'Marvel/Content/Marvel/Characters/{hero}/{target}/{target}_{k}' for k in ('ShowBP', 'ChildBP')]
         bps = [b for b in bps if b + '.uasset' not in mod.other_paths]
+        # Disabled: the game rejects the patched blueprint ("Bad import index") and crashes
+        # on the profile screen. Kept for reference until the soft path format is understood.
+        if not PATCH_SKIN_BP:
+            bps = []
         bp_done = []
         if bps:
             legb = os.path.join(work, 'legacy_bp')

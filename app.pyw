@@ -14,7 +14,8 @@ from tkinter import filedialog, messagebox, ttk
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import mr_core as core  # noqa: E402
-import mr_assets  # noqa: E402
+import mr_assets
+import mr_explore  # noqa: E402
 
 try:
     from PIL import Image, ImageDraw, ImageTk
@@ -366,6 +367,8 @@ class App(tk.Tk):
         self.gear.pack(side='right', padx=(6, 0))
         Button(hin, '📁  ~mods', lambda: self.open_folder(os.path.join(self.paks_var.get(), '~mods')),
                primary=False, width=100, height=34, font_size=9, bg=HEAD).pack(side='right', padx=6)
+        Button(hin, '🔍  Explorer', lambda: self.open_explorer(), primary=False, width=110, height=34, font_size=9,
+               bg=HEAD).pack(side='right', padx=6)
         Button(hin, '⟳', lambda: self.reload_game(), primary=False, width=40, height=34, font_size=12, bg=HEAD).pack(side='right', padx=6)
         self.warn_chip = tk.Label(hin, text='', bg='#2b2310', fg=GOLD, font=(FONT_D, 9, 'bold'), padx=10, pady=6, cursor='hand2')
         self.warn_chip.bind('<Button-1>', lambda e: self.show_incomplete())
@@ -834,6 +837,8 @@ class App(tk.Tk):
         t = tk.Frame(f, bg=CARD)
         t.pack(side='left', fill='x', expand=True)
         tk.Label(t, text=self.hero_name(m.hero).upper(), bg=CARD, fg=TEXT, font=(FONT_TITLE, 15), anchor='w').pack(fill='x')
+        Button(f, '🔍  Voir le contenu', lambda: self.open_explorer(m.base), primary=False, width=150, height=34,
+               font_size=9, bg=CARD).pack(side='right', padx=10)
         tk.Label(t, text=f'{pretty_mod_name(m.base)}  ·  {len(m.meshes)} modèle(s) 3D déplacé(s), le reste du mod reste en place',
                  bg=CARD, fg=MUTED, font=(FONT, 8), anchor='w').pack(fill='x')
 
@@ -997,11 +1002,619 @@ class App(tk.Tk):
         self.background('Création du mod…', job, done)
         self.after(200, self._restore_run_text)
 
+    def open_explorer(self, base=None):
+        if not self.retoc or not self.paks_var.get():
+            messagebox.showinfo(APP_NAME, 'Le jeu n\'est pas encore chargé.')
+            return
+        w = getattr(self, 'explorer', None)
+        if w is not None and w.winfo_exists():
+            w.deiconify(); w.lift()
+        else:
+            self.explorer = w = Explorer(self)
+        if base:
+            w.open_mod(base)
+
     def _restore_run_text(self):
         if self.busy:
             self.after(200, self._restore_run_text)
         else:
             self.run_btn.set_text('Créer le mod')
+
+
+# ---------------------------------------------------------------- explorer window
+
+class Explorer(tk.Toplevel):
+    """Look inside any mod in ~mods: 3D models, textures, UI images, sounds, materials and data files."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        s = app.scale
+        self.title(f'{APP_NAME} — Explorateur de mods')
+        self.configure(bg=BG)
+        self.geometry(f'{int(1180 * s)}x{int(780 * s)}')
+        self.minsize(int(900 * s), int(600 * s))
+        ico = os.path.join(HERE, 'assets', 'logo.ico')
+        if os.path.exists(ico):
+            try:
+                self.iconbitmap(ico)
+            except tk.TclError:
+                pass
+        self.after(10, lambda: App._dark_titlebar(self))
+        self.contents = {}          # base -> mr_explore.Contents
+        self.loading = set()
+        self.base = None
+        self.kind = None
+        self.rows = {}
+        self.photos = []            # keep PhotoImages alive
+        self.mesh = None            # (pts, tris)
+        self.view = dict(yaw=1.5708, pitch=0.12, zoom=1.0)
+        self.render_busy = False
+        self.render_again = False
+        self.gen = 0                # bumps when the tab changes: stale background work is ignored
+        self._style()
+        self._build()
+        self.fill_mods()
+        self.protocol('WM_DELETE_WINDOW', self.close)
+
+    # ------------------------------------------------------------ layout
+    def _style(self):
+        st = ttk.Style(self)
+        st.configure('Dark.Treeview', background=CARD, fieldbackground=CARD, foreground=TEXT, bordercolor=PANEL,
+                     rowheight=int(24 * self.app.scale), font=(FONT, 9))
+        st.map('Dark.Treeview', background=[('selected', ACCENT_DIM)], foreground=[('selected', TEXT)])
+        st.configure('Dark.Treeview.Heading', background=PANEL, foreground=MUTED, bordercolor=PANEL,
+                     relief='flat', font=(FONT, 8, 'bold'))
+        st.map('Dark.Treeview.Heading', background=[('active', CARD_HOVER)])
+
+    def _build(self):
+        s = self.app.scale
+        top = tk.Frame(self, bg='#12141c')
+        top.pack(fill='x')
+        tk.Label(top, image=self.app._logo(30), bg='#12141c').pack(side='left', padx=(18, 10), pady=10)
+        tk.Label(top, text='EXPLORATEUR', bg='#12141c', fg=TEXT, font=(FONT_TITLE, 16)).pack(side='left')
+        tk.Label(top, text='  voir ce que contient un mod : modèles 3D, textures, interface, sons, fichiers',
+                 bg='#12141c', fg=MUTED, font=(FONT, 9)).pack(side='left')
+        tk.Frame(self, bg=ACCENT, height=2).pack(fill='x')
+
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill='both', expand=True, padx=16, pady=14)
+        left = tk.Frame(body, bg=PANEL, width=int(300 * s))
+        left.pack(side='left', fill='y')
+        left.pack_propagate(False)
+        tk.Label(left, text='MODS INSTALLÉS', bg=PANEL, fg=TEXT, font=(FONT_TITLE, 12)).pack(anchor='w', padx=14, pady=(14, 8))
+        self.q_var = tk.StringVar()
+        self.q_var.trace_add('write', lambda *a: self.fill_mods())
+        sb = tk.Frame(left, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        sb.pack(fill='x', padx=14, pady=(0, 8))
+        tk.Label(sb, text='⌕', bg=CARD, fg=MUTED, font=(FONT, 12)).pack(side='left', padx=(8, 4))
+        tk.Entry(sb, textvariable=self.q_var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat',
+                 font=(FONT, 10)).pack(side='left', fill='x', expand=True, ipady=5)
+        self.mod_list = Scrollable(left)
+        self.mod_list.pack(fill='both', expand=True, padx=(14, 2), pady=(0, 12))
+
+        right = tk.Frame(body, bg=PANEL)
+        right.pack(side='left', fill='both', expand=True, padx=(12, 0))
+        hb = tk.Frame(right, bg=PANEL)
+        hb.pack(fill='x', padx=16, pady=(14, 6))
+        self.title_lbl = tk.Label(hb, text='Choisis un mod à gauche', bg=PANEL, fg=TEXT, font=(FONT_TITLE, 15), anchor='w')
+        self.title_lbl.pack(fill='x')
+        self.sub_lbl = tk.Label(hb, text='', bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w')
+        self.sub_lbl.pack(fill='x')
+        self.tabs = tk.Frame(right, bg=PANEL)
+        self.tabs.pack(fill='x', padx=16, pady=(4, 8))
+        self.page = tk.Frame(right, bg=PANEL)
+        self.page.pack(fill='both', expand=True, padx=16, pady=(0, 14))
+
+    def close(self):
+        self.stop_sound()
+        for c in self.contents.values():
+            c.close()
+        self.destroy()
+
+    # ------------------------------------------------------------ mods list
+    def fill_mods(self):
+        lst = self.mod_list
+        lst.clear()
+        self.rows.clear()
+        mods = mr_explore.list_mods(os.path.join(self.app.paks_var.get(), '~mods'))
+        self.all_mods = mods
+        q = self.q_var.get().strip().lower()
+        for base in sorted(mods, key=lambda b: pretty_mod_name(b).lower()):
+            if q and q not in base.lower() and q not in pretty_mod_name(base).lower():
+                continue
+            info = self.app.mods.get(base)
+            card = Card(lst.inner, on_click=lambda c, b=base: self.open_mod(b))
+            card.pack(fill='x', pady=3, padx=(0, 6))
+            if info:
+                pic = self.app.img.get(self.app.assets.hero_pic(info.hero), 38, 10, self.app.hero_name(info.hero))
+                sub = f'{self.app.hero_name(info.hero)} · skin'
+            else:
+                fs = mods[base]
+                big = 'utoc' not in fs
+                pic = self.app.img.get(None, 38, 10, ''.join(w[0] for w in pretty_mod_name(base).split()[:2]) or '?')
+                sub = 'ancien format .pak' if big else 'mod'
+            tk.Label(card, image=pic, bg=CARD).pack(side='left', padx=8, pady=6)
+            t = tk.Frame(card, bg=CARD)
+            t.pack(side='left', fill='x', expand=True)
+            tk.Label(t, text=pretty_mod_name(base), bg=CARD, fg=TEXT, font=(FONT_D, 10, 'bold'), anchor='w').pack(fill='x')
+            size = sum(os.path.getsize(f) for f in mods[base].values()) / 1e6
+            tk.Label(t, text=f'{sub} · {size:.1f} Mo', bg=CARD, fg=MUTED, font=(FONT, 8), anchor='w').pack(fill='x')
+            card.finish()
+            self.rows[base] = card
+            if base == self.base:
+                card.set_selected(True)
+
+    def open_mod(self, base):
+        if base not in getattr(self, 'all_mods', {}):
+            self.fill_mods()
+        if base not in self.all_mods:
+            return
+        self.base = base
+        for b, c in self.rows.items():
+            c.set_selected(b == base)
+        self.title_lbl.configure(text=pretty_mod_name(base))
+        self.gen += 1
+        self.clear_page()
+        for w in self.tabs.winfo_children():
+            w.destroy()
+        if base in self.contents:
+            self.show_contents()
+            return
+        self.sub_lbl.configure(text='Lecture du mod… (quelques secondes)')
+        tk.Label(self.page, text='⏳  Extraction du contenu…', bg=PANEL, fg=MUTED, font=(FONT, 11)).pack(pady=60)
+        if base in self.loading:
+            return
+        self.loading.add(base)
+        files = self.all_mods[base]
+        paks, oodle, retoc = self.app.paks_var.get(), self.app.oodle_dll(), self.app.retoc
+
+        def job():
+            try:
+                c = mr_explore.Contents(retoc, paks, files, oodle, log=self.app.write).load()
+                err = None
+            except Exception as e:
+                c, err = None, str(e)
+
+            def done():
+                self.loading.discard(base)
+                if not self.winfo_exists():
+                    return
+                if c:
+                    self.contents[base] = c
+                if self.base == base:
+                    if err:
+                        self.clear_page()
+                        self.sub_lbl.configure(text='Erreur : ' + err[:200])
+                    else:
+                        self.show_contents()
+            self.app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    # ------------------------------------------------------------ tabs
+    def show_contents(self):
+        c = self.contents[self.base]
+        counts = {k: len(c.by_kind(k)) for k, _ in mr_explore.KINDS}
+        total = sum(counts.values())
+        size = sum(i.size for i in c.items) / 1e6
+        self.sub_lbl.configure(text=f'{total} fichier(s) · {size:.1f} Mo une fois extraits')
+        for w in self.tabs.winfo_children():
+            w.destroy()
+        self.tab_btns = {}
+        first = None
+        for k, label in mr_explore.KINDS + [('all', 'Tous les fichiers')]:
+            n = total if k == 'all' else counts[k]
+            if not n:
+                continue
+            first = first or k
+            b = tk.Label(self.tabs, text=f'{label}  {n}', bg=CARD, fg=MUTED, font=(FONT_D, 9, 'bold'),
+                         padx=12, pady=6, cursor='hand2')
+            b.pack(side='left', padx=(0, 6))
+            b.bind('<Button-1>', lambda e, k=k: self.show_kind(k))
+            self.tab_btns[k] = b
+        if not first:
+            self.clear_page()
+            tk.Label(self.page, text='Rien de lisible dans ce mod.', bg=PANEL, fg=MUTED, font=(FONT, 11)).pack(pady=60)
+            return
+        self.show_kind(self.kind if self.kind in self.tab_btns else first)
+
+    def show_kind(self, kind):
+        self.kind = kind
+        self.gen += 1
+        for k, b in self.tab_btns.items():
+            b.configure(bg=ACCENT if k == kind else CARD, fg='white' if k == kind else MUTED)
+        self.clear_page()
+        c = self.contents[self.base]
+        items = c.items if kind == 'all' else c.by_kind(kind)
+        if kind == 'mesh':
+            self.page_mesh(items)
+        elif kind in ('texture', 'ui'):
+            self.page_textures(items)
+        elif kind == 'audio':
+            self.page_audio(items)
+        else:
+            self.page_files(items)
+
+    def clear_page(self):
+        self.stop_sound()
+        for w in self.page.winfo_children():
+            w.destroy()
+        self.photos = []
+
+    def tree(self, parent, cols, widths, height=10):
+        f = tk.Frame(parent, bg=PANEL)
+        tv = ttk.Treeview(f, columns=cols, show='headings', style='Dark.Treeview', height=height, selectmode='browse')
+        for c, w in zip(cols, widths):
+            tv.heading(c, text=c)
+            tv.column(c, width=int(w * self.app.scale), stretch=(w == widths[0]), anchor='w')
+        sb = ttk.Scrollbar(f, orient='vertical', command=tv.yview, style='Dark.Vertical.TScrollbar')
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        return f, tv
+
+    # ------------------------------------------------------------ 3D
+    def page_mesh(self, items):
+        s = self.app.scale
+        side = tk.Frame(self.page, bg=PANEL, width=int(240 * s))
+        side.pack(side='left', fill='y')
+        side.pack_propagate(False)
+        f, tv = self.tree(side, ('Modèle',), (220,))
+        f.pack(fill='both', expand=True)
+        for i, it in enumerate(items):
+            tv.insert('', 'end', iid=str(i), values=(it.name[:-7] if it.name.endswith('.uasset') else it.name,))
+        ctr = tk.Frame(side, bg=PANEL)
+        ctr.pack(fill='x', pady=(10, 0))
+        for txt, fn in (('⟲', lambda: self.turn(-0.5236)), ('⟳', lambda: self.turn(0.5236)),
+                        ('▲', lambda: self.tilt(-0.2)), ('▼', lambda: self.tilt(0.2)),
+                        ('＋', lambda: self.zoom(1.25)), ('－', lambda: self.zoom(0.8))):
+            Button(ctr, txt, fn, primary=False, width=int(36 * s), height=int(32 * s), font_size=11).pack(side='left', padx=2)
+        Button(side, 'Vue de face', self.reset_view, primary=False, height=int(32 * s), font_size=9).pack(fill='x', pady=(8, 0))
+        self.tex_btn = Button(side, '🎨  Textures : oui', self.toggle_textures, primary=False, height=int(32 * s), font_size=9)
+        self.tex_btn.pack(fill='x', pady=(6, 0))
+        Button(side, '💾  Enregistrer l\'image', self.save_render, primary=False, height=int(32 * s), font_size=9).pack(fill='x', pady=(6, 0))
+        tk.Label(side, text='Astuce : fais glisser le modèle\navec la souris pour le tourner.', bg=PANEL, fg=FAINT,
+                 font=(FONT, 8), justify='left').pack(anchor='w', pady=(10, 0))
+        view = tk.Frame(self.page, bg='#14161d')
+        view.pack(side='left', fill='both', expand=True, padx=(12, 0))
+        self.mesh_info = tk.Label(view, text='', bg='#14161d', fg=MUTED, font=(FONT, 9))
+        self.mesh_info.pack(anchor='w', padx=6, pady=4)
+        self.mesh_lbl = tk.Label(view, bg='#14161d', cursor='fleur')
+        self.mesh_lbl.pack(fill='both', expand=True)
+        self.mesh_lbl.bind('<ButtonPress-1>', self._drag_start)
+        self.mesh_lbl.bind('<ButtonRelease-1>', self._drag_end)
+        self.mesh_lbl.bind('<MouseWheel>', lambda e: self.zoom(1.15 if e.delta > 0 else 0.87))
+        self.mesh_lbl.bind('<Configure>', lambda e: self.mesh and self.render())
+        tv.bind('<<TreeviewSelect>>', lambda e: self.load_mesh(items[int(tv.selection()[0])]))
+        if items:
+            tv.selection_set('0')
+
+    def toggle_textures(self):
+        self.show_tex = not getattr(self, 'show_tex', True)
+        self.tex_btn.set_text('🎨  Textures : ' + ('oui' if self.show_tex else 'non'))
+        self.render()
+
+    def load_mesh(self, item):
+        self.mesh = None
+        self.mesh_colors = None
+        self.mesh_info.configure(text='Lecture du modèle…')
+        self.mesh_lbl.configure(image='')
+        gen = self.gen
+
+        def job():
+            try:
+                pts, tris, info = mr_explore.mesh_geometry(item.file)
+                res = (pts, tris, info, None)
+            except Exception as e:
+                res = (None, None, None, str(e))
+
+            def done():
+                if gen != self.gen or not self.winfo_exists():
+                    return
+                pts, tris, info, err = res
+                if err:
+                    self.mesh_info.configure(text=f'Aperçu impossible : {err}')
+                    return
+                self.mesh = (pts, tris)
+                self.mesh_info.configure(text=f'{item.name[:-7]}  ·  {info}  ·  chargement des textures…')
+                self.render()
+            self.app.ui(done)
+            if res[3]:
+                return
+            # second pass: colours from the materials (may extract textures from the game)
+            try:
+                tp, tt, tc, _ = mr_explore.textured_model(contents, item.file, log=self.app.write)
+                tres = (tp, tt, tc)
+            except Exception:
+                tres = None
+
+            def done2():
+                if gen != self.gen or not self.winfo_exists():
+                    return
+                if tres and tres[2] is not None:
+                    self.mesh = (tres[0], tres[1]); self.mesh_colors = tres[2]
+                    self.mesh_info.configure(text=f'{item.name[:-7]}  ·  {res[2]}  ·  textures du jeu et du mod')
+                else:
+                    self.mesh_info.configure(text=f'{item.name[:-7]}  ·  {res[2]}  ·  textures indisponibles')
+                self.render()
+            self.app.ui(done2)
+        contents = self.contents[self.base]
+        threading.Thread(target=job, daemon=True).start()
+
+    def render(self):
+        if not self.mesh:
+            return
+        if self.render_busy:
+            self.render_again = True
+            return
+        self.render_busy = True
+        w, h = max(self.mesh_lbl.winfo_width(), 200), max(self.mesh_lbl.winfo_height(), 200)
+        size = min(w, h)
+        pts, tris = self.mesh
+        colors = self.mesh_colors if getattr(self, 'show_tex', True) else None
+        v = dict(self.view)
+        gen = self.gen
+
+        def job():
+            try:
+                im = mr_explore.render_mesh(pts, tris, v['yaw'], v['pitch'], size, v['zoom'], bg=(20, 22, 29), colors=colors)
+            except Exception:
+                im = None
+
+            def done():
+                self.render_busy = False
+                if gen == self.gen and im is not None and self.winfo_exists():
+                    self.last_render = im
+                    ph = ImageTk.PhotoImage(im)
+                    self.photos = [ph]
+                    self.mesh_lbl.configure(image=ph)
+                if self.render_again:
+                    self.render_again = False
+                    self.render()
+            self.app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    def turn(self, a):
+        self.view['yaw'] += a; self.render()
+
+    def tilt(self, a):
+        self.view['pitch'] = max(-1.4, min(1.4, self.view['pitch'] + a)); self.render()
+
+    def zoom(self, f):
+        self.view['zoom'] = max(0.3, min(6.0, self.view['zoom'] * f)); self.render()
+
+    def reset_view(self):
+        self.view = dict(yaw=1.5708, pitch=0.12, zoom=1.0); self.render()
+
+    def _drag_start(self, e):
+        self._drag = (e.x, e.y)
+
+    def _drag_end(self, e):
+        x0, y0 = getattr(self, '_drag', (e.x, e.y))
+        dx, dy = e.x - x0, e.y - y0
+        if abs(dx) + abs(dy) > 3:
+            self.view['yaw'] += dx * 0.012
+            self.view['pitch'] = max(-1.4, min(1.4, self.view['pitch'] + dy * 0.008))
+            self.render()
+
+    def save_render(self):
+        im = getattr(self, 'last_render', None)
+        if im is None:
+            return
+        p = filedialog.asksaveasfilename(parent=self, defaultextension='.png', filetypes=[('PNG', '*.png')],
+                                         initialfile=f'{pretty_mod_name(self.base)}.png')
+        if p:
+            im.save(p)
+
+    # ------------------------------------------------------------ textures
+    def page_textures(self, items):
+        grid = Scrollable(self.page)
+        grid.pack(fill='both', expand=True)
+        cols = max(1, (self.page.winfo_width() or int(800 * self.app.scale)) // int(170 * self.app.scale))
+        cells = []
+        for n, it in enumerate(items):
+            cell = tk.Frame(grid.inner, bg=CARD, cursor='hand2')
+            cell.grid(row=n // cols, column=n % cols, padx=5, pady=5, sticky='n')
+            img = tk.Label(cell, bg='#101218', width=int(150 * self.app.scale), height=int(150 * self.app.scale),
+                           text='…', fg=FAINT)
+            img.pack(padx=6, pady=(6, 2))
+            nm = it.name[:-7] if it.name.endswith('.uasset') else it.name
+            tk.Label(cell, text=nm[:22] + ('…' if len(nm) > 22 else ''), bg=CARD, fg=TEXT, font=(FONT, 8)).pack()
+            info = tk.Label(cell, text='', bg=CARD, fg=FAINT, font=(FONT, 7))
+            info.pack(pady=(0, 6))
+            for w in (cell, img, info):
+                w.bind('<Button-1>', lambda e, it=it: self.big_texture(it))
+            Tooltip(img, it.path)
+            cells.append((it, img, info))
+        gen = self.gen
+        size = int(150 * self.app.scale)
+
+        def job():
+            for it, img, info in cells:
+                if gen != self.gen:
+                    return
+                try:
+                    im, txt = mr_explore.decode_texture(it.file, 512)
+                    im.thumbnail((size, size))
+                    bg = Image.new('RGBA', (size, size), (16, 18, 24, 255))
+                    # checkerboard behind transparent textures
+                    d = ImageDraw.Draw(bg)
+                    for yy in range(0, size, 12):
+                        for xx in range(0, size, 12):
+                            if (xx + yy) // 12 % 2:
+                                d.rectangle((xx, yy, xx + 11, yy + 11), fill=(26, 28, 36, 255))
+                    bg.alpha_composite(im, ((size - im.width) // 2, (size - im.height) // 2))
+                    res = (bg, txt.split(' · ')[0] + ' · ' + txt.split(' · ')[1])
+                except Exception as e:
+                    res = (None, 'illisible')
+
+                def done(img=img, info=info, res=res):
+                    if gen != self.gen or not img.winfo_exists():
+                        return
+                    if res[0] is not None:
+                        ph = ImageTk.PhotoImage(res[0])
+                        self.photos.append(ph)
+                        img.configure(image=ph, text='', width=size, height=size)
+                    else:
+                        img.configure(text='✕')
+                    info.configure(text=res[1])
+                self.app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    def big_texture(self, it):
+        try:
+            im, txt = mr_explore.decode_texture(it.file, 4096)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f'Texture illisible : {e}', parent=self)
+            return
+        w = tk.Toplevel(self)
+        w.title(it.name)
+        w.configure(bg=BG)
+        App._dark_titlebar(w)
+        top = tk.Frame(w, bg=BG)
+        top.pack(fill='x', padx=12, pady=8)
+        tk.Label(top, text=it.name[:-7] if it.name.endswith('.uasset') else it.name, bg=BG, fg=TEXT,
+                 font=(FONT_TITLE, 13)).pack(side='left')
+        tk.Label(top, text='   ' + txt, bg=BG, fg=MUTED, font=(FONT, 9)).pack(side='left')
+
+        def save():
+            p = filedialog.asksaveasfilename(parent=w, defaultextension='.png', filetypes=[('PNG', '*.png')],
+                                             initialfile=os.path.splitext(it.name)[0] + '.png')
+            if p:
+                im.save(p)
+        Button(top, '💾  Enregistrer en PNG', save, primary=False, width=170, height=32, font_size=9, bg=BG).pack(side='right')
+        view = im.copy()
+        maxs = int(min(w.winfo_screenwidth() * 0.8, w.winfo_screenheight() * 0.75))
+        view.thumbnail((maxs, maxs))
+        ph = ImageTk.PhotoImage(view)
+        lbl = tk.Label(w, image=ph, bg='#101218')
+        lbl.image = ph
+        lbl.pack(padx=12, pady=(0, 12))
+        tk.Label(w, text=it.path, bg=BG, fg=FAINT, font=(FONT, 8)).pack(pady=(0, 8))
+
+    # ------------------------------------------------------------ audio
+    def page_audio(self, items):
+        s = self.app.scale
+        top = tk.Frame(self.page, bg=PANEL)
+        top.pack(fill='x')
+        f1, files = self.tree(top, ('Fichier', 'Taille'), (420, 90), height=4)
+        f1.pack(fill='x')
+        bar = tk.Frame(self.page, bg=PANEL)
+        bar.pack(fill='x', pady=8)
+        Button(bar, '▶  Écouter', self.play_selected, width=120, height=34, font_size=10).pack(side='left')
+        Button(bar, '■  Stop', self.stop_sound, primary=False, width=90, height=34, font_size=10).pack(side='left', padx=6)
+        Button(bar, '💾  Exporter en WAV', self.export_sound, primary=False, width=170, height=34, font_size=9).pack(side='left')
+        self.audio_status = tk.Label(bar, text='Double-clique sur un son pour l\'écouter.', bg=PANEL, fg=MUTED, font=(FONT, 9))
+        self.audio_status.pack(side='left', padx=12)
+        f2, self.sounds_tv = self.tree(self.page, ('Son', 'ID Wwise', 'Taille', 'Durée'), (200, 140, 90, 80), height=14)
+        f2.pack(fill='both', expand=True)
+        self.sounds_tv.bind('<Double-1>', lambda e: self.play_selected())
+        self.audio_items = items
+        for n, it in enumerate(items):
+            files.insert('', 'end', iid=str(n), values=(it.path, f'{it.size / 1e6:.1f} Mo'))
+        files.bind('<<TreeviewSelect>>', lambda e: self.load_bank(items[int(files.selection()[0])]))
+        if items:
+            files.selection_set('0')
+
+    def load_bank(self, it):
+        tv = self.sounds_tv
+        tv.delete(*tv.get_children())
+        self.sound_src = {}
+        if not it.file:
+            self.audio_status.configure(text='Fichier non extrait.')
+            return
+        data = open(it.file, 'rb').read()
+        if it.path.lower().endswith('.wem'):
+            sounds = [(0, (0, len(data)))]
+        else:
+            sounds = mr_explore.bank_sounds(data)
+        self.bank_data = data
+        for n, (wid, (o, sz)) in enumerate(sounds, 1):
+            iid = f'{n}'
+            self.sound_src[iid] = (wid, o, sz)
+            tv.insert('', 'end', iid=iid, values=(f'Son {n}', wid, f'{sz / 1024:.0f} Ko', ''))
+        self.audio_status.configure(text=f'{len(sounds)} son(s) dans ce fichier. Double-clique pour écouter.'
+                                    if sounds else 'Aucun son intégré (banque d\'événements seulement).')
+
+    def _wav(self, iid):
+        wid, o, sz = self.sound_src[iid]
+        d = os.path.join(self.contents[self.base].dir, 'wav')
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, f'{wid}_{o}.wav')
+        if not os.path.exists(p):
+            mr_explore.wem_to_wav(self.bank_data[o:o + sz], p)
+        return p
+
+    def play_selected(self):
+        sel = self.sounds_tv.selection() if hasattr(self, 'sounds_tv') else ()
+        if not sel:
+            return
+        iid = sel[0]
+        try:
+            p = self._wav(iid)
+        except Exception as e:
+            self.audio_status.configure(text=f'Lecture impossible : {e}')
+            return
+        dur = mr_explore.wav_duration(p)
+        vals = list(self.sounds_tv.item(iid, 'values'))
+        vals[3] = f'{dur:.1f} s'
+        self.sounds_tv.item(iid, values=vals)
+        self.audio_status.configure(text=f'▶ {vals[0]} ({dur:.1f} s)')
+        import winsound
+        winsound.PlaySound(p, winsound.SND_FILENAME | winsound.SND_ASYNC)
+
+    def stop_sound(self):
+        try:
+            import winsound
+            winsound.PlaySound(None, 0)
+        except Exception:
+            pass
+
+    def export_sound(self):
+        sel = self.sounds_tv.selection() if hasattr(self, 'sounds_tv') else ()
+        if not sel:
+            return
+        try:
+            src = self._wav(sel[0])
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e), parent=self)
+            return
+        p = filedialog.asksaveasfilename(parent=self, defaultextension='.wav', filetypes=[('WAV', '*.wav')],
+                                         initialfile=f'{pretty_mod_name(self.base)}_{self.sound_src[sel[0]][0]}.wav')
+        if p:
+            import shutil
+            shutil.copyfile(src, p)
+
+    # ------------------------------------------------------------ files / data / materials
+    def page_files(self, items):
+        pw = tk.PanedWindow(self.page, orient='vertical', bg=PANEL, sashwidth=6, bd=0)
+        pw.pack(fill='both', expand=True)
+        f, tv = self.tree(pw, ('Fichier', 'Type', 'Taille'), (420, 170, 80), height=10)
+        pw.add(f, minsize=120)
+        txt = tk.Text(pw, bg='#101218', fg=TEXT, insertbackground=TEXT, relief='flat', font=('Consolas', 9),
+                      padx=10, pady=8, wrap='none', highlightthickness=0)
+        pw.add(txt, minsize=120)
+        names = dict(mr_explore.KINDS)
+        for n, it in enumerate(items):
+            kind = it.cls or names.get(it.kind, it.kind)
+            tv.insert('', 'end', iid=str(n), values=(it.path, kind, f'{it.size / 1024:.0f} Ko'))
+
+        def show(e=None):
+            sel = tv.selection()
+            if not sel:
+                return
+            it = items[int(sel[0])]
+            try:
+                content = mr_explore.text_preview(it)
+            except Exception as ex:
+                content = f'Aperçu impossible : {ex}'
+            txt.configure(state='normal')
+            txt.delete('1.0', 'end')
+            txt.insert('1.0', f'{it.path}\n\n{content}')
+            txt.configure(state='disabled')
+        tv.bind('<<TreeviewSelect>>', show)
+        if items:
+            tv.selection_set('0')
 
 
 if __name__ == '__main__':
