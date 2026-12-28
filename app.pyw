@@ -65,6 +65,123 @@ def pretty_mod_name(base: str) -> str:
     return s or base
 
 
+# ---------------------------------------------------------------- icons
+# Real vector icons from Windows' own icon font (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on 10)
+# in place of emoji: any label, button or menu entry whose text starts with one of these symbols gets the
+# icon, drawn in the text colour.
+ICONS = {
+    '⚙': 0xE713, '🔍': 0xE721, '⌕': 0xE721, '📁': 0xE8B7, '⟳': 0xE72C, '↺': 0xE72C, '⟲': 0xE72C, '＋': 0xE710,
+    '📦': 0xE7B8, '▶': 0xE768, '⚠': 0xE7BA, '☆': 0xE734, '★': 0xE735, '✎': 0xE70F, '🖼': 0xE91B, '⋯': 0xE712,
+    '✓': 0xE73E, '✔': 0xE73E, '🏷': 0xE8EC, '🗑': 0xE74D, '💾': 0xE74E, '⇄': 0xE8AB, '⏳': 0xE823, '📋': 0xE77F,
+    '📄': 0xE8A5, '➜': 0xE72A, '✕': 0xE711, '🎨': 0xE790, '👗': 0xE771, '👕': 0xE77B, '🎽': 0xE716,
+    '☑': 0xE73A, '☐': 0xE739,
+}
+_ICON_FONT = next((f for f in (r'C:\Windows\Fonts\SegoeIcons.ttf', r'C:\Windows\Fonts\segmdl2.ttf') if os.path.exists(f)), None)
+_icon_cache = {}
+
+
+def split_icon(text):
+    """'💾  Save' -> (0xE74E, 'Save'); text without a leading icon -> (None, text)."""
+    if not isinstance(text, str) or not text or not _ICON_FONT:
+        return None, text
+    head = text[0]
+    if head in ICONS:
+        rest = text[1:].lstrip('\ufe0f').strip()
+        return ICONS[head], rest
+    return None, text
+
+
+def icon_image(cp, px, color):
+    """The icon as a Tk image, px pixels high, in this colour (cached)."""
+    key = (cp, px, color)
+    im = _icon_cache.get(key)
+    if im is None:
+        from PIL import Image, ImageDraw, ImageFont, ImageTk
+        big = px * 4                                     # draw large, then shrink: smooth edges
+        f = ImageFont.truetype(_ICON_FONT, big)
+        mask = Image.new('L', (big + 8, big + 8), 0)
+        ImageDraw.Draw(mask).text(((big + 8) // 2, (big + 8) // 2), chr(cp), font=f, fill=255, anchor='mm')
+        mask = mask.resize((px + 2, px + 2), Image.LANCZOS)
+        rgba = Image.new('RGBA', mask.size, color)
+        rgba.putalpha(mask)
+        im = _icon_cache[key] = ImageTk.PhotoImage(rgba)
+    return im
+
+
+def _font_px(widget, font, default=10):
+    try:
+        size = font[1] if isinstance(font, (tuple, list)) else int(str(font).split()[1])
+    except Exception:
+        size = default
+    size = abs(int(size)) if int(size) > 0 else abs(int(size)) / max(1.0, float(widget.tk.call('tk', 'scaling')))
+    return max(10, int(round(size * float(widget.tk.call('tk', 'scaling')) * 1.05)))
+
+
+def _label_icons(cls):
+    """Teach a Tk widget class to show a leading icon symbol as the real icon image (recoloured with fg)."""
+    init, conf, cget = cls.__init__, cls.configure, cls.cget
+
+    def convert(self, kw):
+        """Rewrite configure options: icon symbol -> image; recolour the icon when fg or font change."""
+        if 'text' in kw:
+            cp, rest = split_icon(kw['text'])
+            if cp is not None:
+                kw['text'] = (' ' + rest) if rest else ''
+                kw.setdefault('compound', 'left')
+            elif getattr(self, '_icon', None) is not None:
+                kw['image'] = ''                         # plain text again
+            self._icon = cp
+        if 'font' in kw:
+            self._icon_font = kw['font']
+        if getattr(self, '_icon', None) is not None and {'text', 'fg', 'foreground', 'font'} & kw.keys():
+            fg = kw.get('fg') or kw.get('foreground') or str(cget(self, 'fg'))
+            kw['image'] = icon_image(self._icon, _font_px(self, getattr(self, '_icon_font', (FONT, 10))), fg)
+        return kw
+
+    def __init__(self, master=None, cnf=None, **kw):
+        kw = dict(cnf or {}, **kw)
+        self._icon = None
+        self._icon_font = kw.get('font', (FONT, 10))
+        if split_icon(kw.get('text'))[0] is None:
+            return init(self, master, **kw)
+        text = kw.pop('text')
+        init(self, master, **kw)
+        conf(self, **convert(self, {'text': text}))
+
+    def configure(self, cnf=None, **kw):
+        if isinstance(cnf, str):                          # option query
+            return conf(self, cnf)
+        kw = dict(cnf or {}, **kw)
+        if not kw:
+            return conf(self)
+        return conf(self, **convert(self, kw))
+
+    cls.__init__ = __init__
+    cls.configure = cls.config = configure
+
+
+_label_icons(tk.Label)
+
+
+def _menu_icons():
+    """Menu entries: a leading icon symbol becomes the icon image."""
+    def wrap(orig):
+        def f(self, cnf=None, **kw):
+            kw = dict(cnf or {}, **kw)
+            cp, rest = split_icon(kw.get('label'))
+            if cp is not None:
+                kw['label'] = '  ' + rest
+                kw['image'] = icon_image(cp, _font_px(self, (FONT, 10)), TEXT)
+                kw['compound'] = 'left'
+            return orig(self, **kw)
+        return f
+    tk.Menu.add_command = wrap(tk.Menu.add_command)
+    tk.Menu.add_cascade = wrap(tk.Menu.add_cascade)
+
+
+_menu_icons()
+
+
 # ---------------------------------------------------------------- widgets
 
 class Images:
@@ -109,8 +226,10 @@ class Scrollable(tk.Frame):
 
     def __init__(self, parent, bg=PANEL):
         super().__init__(parent, bg=bg)
-        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
-        self.bar = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview, style='Dark.Vertical.TScrollbar')
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0, yscrollincrement=40)
+        self.bar = ttk.Scrollbar(self, orient='vertical', command=self._bar, style='Dark.Vertical.TScrollbar')
+        self._acc = 0.0
+        self._wheel_pending = False
         self.inner = tk.Frame(self.canvas, bg=bg)
         self.win = self.canvas.create_window(0, 0, window=self.inner, anchor='nw')
         self.canvas.configure(yscrollcommand=self.bar.set)
@@ -121,13 +240,42 @@ class Scrollable(tk.Frame):
         self.bind_all('<MouseWheel>', self._wheel, add='+')
 
     def _wheel(self, e):
-        w = self.winfo_containing(e.x_root, e.y_root)
+        try:
+            w = self.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):          # pointer over a menu or a closed window
+            return
         while w is not None:
             if w is self:
                 if self.canvas.yview() != (0.0, 1.0):
-                    self.canvas.yview_scroll(int(-e.delta / 120), 'units')
+                    self._acc += -e.delta / 120 * 3        # 3 steps of 40 px per notch
+                    if not self._wheel_pending:           # fast spins: one move per frame
+                        self._wheel_pending = True
+                        self.after_idle(self._apply_wheel)
                 return
             w = w.master
+
+    def _apply_wheel(self):
+        self._wheel_pending = False
+        steps = int(self._acc)
+        self._acc -= steps
+        if steps:
+            self._frozen(lambda: self.canvas.yview_scroll(steps, 'units'))
+
+    def _bar(self, *args):
+        self._frozen(lambda: self.canvas.yview(*args))
+
+    def _frozen(self, move):
+        """Move the list with Windows painting paused, then show it in one go: every card is its own little
+        window, and painted one by one they tear while scrolling."""
+        hwnd = self.canvas.winfo_id()
+        u = ctypes.windll.user32
+        u.SendMessageW(hwnd, 0x000B, 0, 0)                 # WM_SETREDRAW off
+        try:
+            move()
+            self.canvas.update_idletasks()
+        finally:
+            u.SendMessageW(hwnd, 0x000B, 1, 0)
+            u.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)   # INVALIDATE|ERASE|ALLCHILDREN|UPDATENOW
 
     def clear(self):
         for c in self.inner.winfo_children():
@@ -284,7 +432,20 @@ class Button(tk.Canvas):
             outline = LINE
         pts = [r, 0, w - r, 0, w, 0, w, r, w, h - r, w, h, w - r, h, r, h, 0, h, 0, h - r, 0, r, 0, 0]
         self.create_polygon(pts, smooth=True, fill=fill, outline=outline)
-        self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=(FONT, self.fs, 'bold'))
+        cp, rest = split_icon(self.text)
+        if cp is None:
+            self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=(FONT, self.fs, 'bold'))
+            return
+        self._img = icon_image(cp, _font_px(self, (FONT, self.fs + 1)), fg)
+        if not rest:
+            self.create_image(w / 2, h / 2, image=self._img)
+            return
+        tid = self.create_text(0, h / 2, text=rest, fill=fg, font=(FONT, self.fs, 'bold'), anchor='w')
+        tw = self.bbox(tid)[2] - self.bbox(tid)[0]
+        iw = self._img.width()
+        x0 = (w - (iw + 8 + tw)) / 2
+        self.create_image(x0 + iw / 2, h / 2, image=self._img)
+        self.coords(tid, x0 + iw + 8, h / 2)
 
 
 class Toggle(tk.Frame):
@@ -328,6 +489,14 @@ class App(tk.Tk):
                 self.iconbitmap(default=ico)
             except tk.TclError:
                 pass
+        try:      # sharp icon at every size (taskbar, Alt+Tab, title bar)
+            from PIL import Image, ImageTk
+            self._icons = [ImageTk.PhotoImage(Image.open(os.path.join(HERE, 'assets', f'logo_{n}.png')))
+                           for n in (256, 64, 48, 32) if os.path.exists(os.path.join(HERE, 'assets', f'logo_{n}.png'))]
+            if self._icons:
+                self.iconphoto(True, *self._icons)
+        except Exception:
+            pass
         self.after(10, self._dark_titlebar)
         self.scale = max(1.0, self.winfo_fpixels('1i') / 96)
         self.geometry(f'{int(1200 * self.scale)}x{int(800 * self.scale)}')
@@ -350,7 +519,8 @@ class App(tk.Tk):
         self.status_var = tk.StringVar(value='Démarrage…')
         self.install_var = tk.BooleanVar(value=self.settings.get('install', True))
         self.search_var = tk.StringVar()
-        self.search_var.trace_add('write', lambda *a: self.fill_mods())
+        self._mods_q_after = None
+        self.search_var.trace_add('write', lambda *a: self._search_later())
         self._styles()
         self._build()
         self.after(80, self._poll)
@@ -406,7 +576,9 @@ class App(tk.Tk):
         self.warn_chip = tk.Label(hin, text='', bg='#2b2310', fg=GOLD, font=(FONT_D, 9, 'bold'), padx=10, pady=6, cursor='hand2')
         self.warn_chip.bind('<Button-1>', lambda e: self.show_incomplete())
         st = tk.Frame(hin, bg='#1b1e28', highlightthickness=1, highlightbackground=LINE)
-        st.pack(side='right', padx=14)
+        self.status_box = st           # only shown while something is happening (see _status_changed)
+        self._status_hide = None
+        self.status_var.trace_add('write', lambda *a: self._status_changed())
         self.status_dot = tk.Canvas(st, width=10, height=10, bg='#1b1e28', highlightthickness=0)
         self.status_dot.pack(side='left', padx=(10, 6), pady=8)
         tk.Label(st, textvariable=self.status_var, bg='#1b1e28', fg=TEXT, font=(FONT, 9)).pack(side='left', padx=(0, 12))
@@ -458,11 +630,24 @@ class App(tk.Tk):
         self.hero_filter = None
         self.hero_chips = tk.Frame(left, bg=PANEL)
         self.hero_chips.pack(fill='x', padx=16, pady=(0, 8))
+        self.hero_chips.bind('<Configure>', lambda e: self._layout_hero_chips())
         sb = tk.Frame(left, bg=CARD, highlightthickness=1, highlightbackground=LINE)
         sb.pack(fill='x', padx=16, pady=(0, 10))
         tk.Label(sb, text='⌕', bg=CARD, fg=MUTED, font=(FONT, 12)).pack(side='left', padx=(10, 4))
         e = tk.Entry(sb, textvariable=self.search_var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat', font=(FONT, 10))
         e.pack(side='left', fill='x', expand=True, ipady=6)
+        hint = tk.Label(sb, text='Rechercher un mod, un héros, un skin…', bg=CARD, fg=FAINT, font=(FONT, 10), cursor='xterm')
+        hint.bind('<Button-1>', lambda ev: e.focus_set())
+
+        def show_hint(*a):
+            if self.search_var.get() or self.focus_get() is e:
+                hint.place_forget()
+            else:
+                hint.place(in_=e, x=2, rely=0.5, anchor='w')
+        self.search_var.trace_add('write', show_hint)
+        e.bind('<FocusIn>', show_hint)
+        e.bind('<FocusOut>', show_hint)
+        self.after(60, show_hint)
         self.mod_list = Scrollable(left)
         self.mod_list.pack(fill='both', expand=True, padx=(16, 4))
         Button(left, '＋  Ouvrir un autre mod (.utoc)…', self.browse_mod, primary=False, height=38, font_size=9).pack(fill='x', padx=16, pady=12)
@@ -550,6 +735,27 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f'Impossible de lancer le jeu via Steam : {e}')
             return
         self.status_var.set('Lancement de Marvel Rivals…')
+
+    def _status_changed(self):
+        box = getattr(self, 'status_box', None)
+        if box is None:
+            return
+        if self._status_hide:
+            self.after_cancel(self._status_hide)
+            self._status_hide = None
+        text = self.status_var.get()
+        if not text or text.startswith('Prêt'):
+            box.pack_forget()
+            return
+        box.pack(side='right', padx=14)
+        self._status_hide = self.after(7000, self._hide_status)
+
+    def _hide_status(self):
+        self._status_hide = None
+        if self.busy:                                   # still working: keep it up
+            self._status_hide = self.after(2000, self._hide_status)
+        else:
+            self.status_box.pack_forget()
 
     def _section(self, parent, num, title, sub):
         f = tk.Frame(parent, bg=PANEL)
@@ -788,7 +994,7 @@ class App(tk.Tk):
             hidden = set(self.settings.get('hidden_incomplete', []))
             if self.incomplete and not set(self.incomplete) <= hidden:
                 self.warn_chip.configure(text=f'⚠  {len(self.incomplete)}')
-                self.warn_chip.pack(side='right', padx=6, before=self.warn_chip.master.winfo_children()[-1])
+                self.warn_chip.pack(side='right', padx=6)
             else:
                 self.warn_chip.pack_forget()
             if keep and keep in self.mods:
@@ -850,9 +1056,15 @@ class App(tk.Tk):
             os.startfile(path)
 
     # ------------------------------------------------------------------ mods
+    def _search_later(self):
+        if self._mods_q_after:
+            self.after_cancel(self._mods_q_after)
+        self._mods_q_after = self.after(250, self.fill_mods)
+
     def fill_mods(self):
+        self._mods_q_after = None
         lst = self.mod_list
-        lst.clear()
+        lst.begin()
         self.mod_cards.clear()
         q = self.search_var.get().strip().lower()
         self._fill_hero_chips()
@@ -866,13 +1078,15 @@ class App(tk.Tk):
             shown += 1
             card = Card(lst.inner, on_click=lambda c, m=m: self.set_mod(m))
             card.pack(fill='x', pady=4, padx=(0, 8))
-            pic = self.img.get(self.assets.hero_pic(m.hero), 56, 12, self.hero_name(m.hero))
-            tk.Label(card, image=pic, bg=CARD).pack(side='left', padx=10, pady=10)
-            spic = self.img.get(self.assets.skin_pic(m.skin), 34, 8, m.skin[-3:])
-            tk.Label(card, image=spic, bg=CARD).pack(side='right', padx=10)
+            # the skin the mod replaces says more than the hero's face (shown in the line under the name)
+            pic = self.img.get(self.assets.skin_pic(m.skin) or self.assets.hero_pic(m.hero), 56, 12, self.hero_name(m.hero))
+            tk.Label(card, image=pic, bg=CARD).pack(side='left', padx=10, pady=10, anchor='n')
             txt = tk.Frame(card, bg=CARD)
-            txt.pack(side='left', fill='x', expand=True, pady=8)
-            tk.Label(txt, text=self.mod_label(base), bg=CARD, fg=TEXT, font=(FONT_D, 11, 'bold'), anchor='w').pack(fill='x')
+            txt.pack(side='left', fill='x', expand=True, pady=8, padx=(0, 10))
+            name = tk.Label(txt, text=self.mod_label(base), bg=CARD, fg=TEXT, font=(FONT_D, 11, 'bold'), anchor='w',
+                            justify='left', wraplength=int(260 * self.scale))
+            name.pack(fill='x')
+            txt.bind('<Configure>', lambda ev, n=name: n.configure(wraplength=max(120, ev.width - 4)))
             if self.mod_label(base).lower() != self.hero_name(m.hero).lower():
                 tk.Label(txt, text=self.hero_name(m.hero), bg=CARD, fg=ACCENT, font=(FONT, 9, 'bold'), anchor='w').pack(fill='x')
             tk.Label(txt, text=f'remplace : {self.skin_label(m.skin)}', bg=CARD, fg=MUTED, font=(FONT, 8), anchor='w').pack(fill='x')
@@ -885,6 +1099,7 @@ class App(tk.Tk):
         if not shown:
             msg = 'Aucun mod ne correspond.' if q else 'Aucun mod de skin dans ~mods.\nUtilise « Ouvrir un autre mod ».'
             tk.Label(lst.inner, text=msg, bg=PANEL, fg=MUTED, font=(FONT, 10), justify='center').pack(pady=40)
+        lst.commit()
 
     def _fill_hero_chips(self):
         for c in self.hero_chips.winfo_children():
@@ -904,11 +1119,28 @@ class App(tk.Tk):
                 w = tk.Label(self.hero_chips, image=img, bg=PANEL, cursor='hand2', highlightthickness=2,
                              highlightbackground=border, highlightcolor=border)
                 Tooltip(w, self.hero_name(hero))
-            w.pack(side='left', padx=(0, 6))
             w.bind('<Button-1>', lambda e: self._set_hero_filter(hero))
         chip(None)
         for h in heroes:
             chip(h)
+        self._chip_cols = 0
+        self._layout_hero_chips()
+
+    def _layout_hero_chips(self):
+        """Hero filter chips in rows that wrap, instead of one row cut at the edge."""
+        kids = [k for k in self.hero_chips.winfo_children() if k.winfo_exists()]   # skip chips being destroyed
+        if not kids:
+            return
+        width = self.hero_chips.winfo_width()
+        if width <= 1:
+            return
+        step = max(k.winfo_reqwidth() for k in kids[1:] or kids) + 6
+        cols = max(2, (width - kids[0].winfo_reqwidth() - 6) // step + 1)
+        if cols == getattr(self, '_chip_cols', 0):
+            return
+        self._chip_cols = cols
+        for i, k in enumerate(kids):
+            k.grid(row=i // cols, column=i % cols, padx=(0, 6), pady=(0, 6), sticky='w')
 
     def _set_hero_filter(self, hero):
         self.hero_filter = hero
@@ -1037,7 +1269,7 @@ class App(tk.Tk):
         card = self.tile_cards.get(self.target)
         if card is None:
             return
-        self._check = tk.Label(card, text='✓', bg=ACCENT, fg='white', font=(FONT_TITLE, 10), width=2)
+        self._check = tk.Label(card, text='✓', bg=ACCENT, fg='white', font=(FONT_TITLE, 10), padx=3, pady=3)
         self._check.keep_bg = True
         self._check.place(relx=1.0, x=-6, y=6, anchor='ne')
         self._check.bind('<Button-1>', lambda e: None)
@@ -3115,6 +3347,16 @@ def _already_open() -> bool:
         return False
 
 
+def _own_taskbar_identity():
+    """Windows groups a window under the program that runs it: without this SkinShift shows up as Python,
+    with Python's icon, in the taskbar."""
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('Flaimeur.SkinShift')
+    except Exception:
+        pass
+
+
 if __name__ == '__main__':
+    _own_taskbar_identity()
     if not _already_open():
         App().mainloop()
