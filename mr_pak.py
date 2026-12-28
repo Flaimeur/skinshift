@@ -127,6 +127,12 @@ class Pak:
         self._oodle = None
         self.f = open(path, 'rb')
         size = os.path.getsize(path)
+        self.old = None
+        self.f.seek(max(0, size - 44))
+        tail = self.f.read(44)
+        if len(tail) == 44 and struct.unpack_from('<I', tail)[0] == self.MAGIC and struct.unpack_from('<I', tail, 4)[0] < 5:
+            self._read_old(tail)            # UE4 pak (v1-v4): plain index, zlib blocks at absolute offsets
+            return
         footer_len = 16 + 1 + 4 + 4 + 8 + 8 + 20 + 5 * 32
         self.f.seek(size - footer_len)
         r = _R(self.f.read(footer_len))
@@ -159,6 +165,40 @@ class Pak:
             for _ in range(fdi.u32()):
                 name = fdi.fstr(); off = fdi.i32()
                 self.entries[(self.mount + d + name).replace('../../../', '').replace('//', '/')] = off
+
+    def _read_old(self, tail: bytes):
+        self.version, index_off, index_size = struct.unpack_from('<IQQ', tail, 4)
+        self.f.seek(index_off)
+        r = _R(self.f.read(index_size))
+        self.mount = r.fstr()
+        self.old, self.entries = {}, {}
+        for i in range(r.i32()):
+            name = r.fstr()
+            e = Entry(); e.path = (self.mount + name).replace('../../../', '').replace('//', '/')
+            e.offset, e.size, e.raw_size = r.u64(), r.u64(), r.u64()
+            e.method = r.u32(); r.p += 20
+            e.blocks = []
+            if e.method and self.version >= 3:
+                for _ in range(r.u32()):
+                    a, b = r.u64(), r.u64(); e.blocks.append((a, b - a))
+            e.encrypted = bool(r.u8()) if self.version >= 3 else False
+            e.block_size = r.u32() if self.version >= 3 else 0
+            if not e.blocks:
+                header = 8 + 8 + 8 + 4 + 20 + (1 + 4 if self.version >= 3 else 0)
+                e.blocks = [(e.offset + header, e.size)]
+            self.old[e.path] = e
+            self.entries[e.path] = i
+
+    def _read_old_entry(self, e) -> bytes:
+        import zlib
+        out = bytearray()
+        for start, size in e.blocks:
+            self.f.seek(start)
+            chunk = self.f.read(size)
+            if e.encrypted:
+                chunk = self.aes.decrypt(self.f.seek(start) and self.f.read(_align16(size)) or chunk)[:size]
+            out += zlib.decompress(chunk) if e.method == 1 else chunk
+        return bytes(out[:e.raw_size])
 
     def _read_maybe_encrypted(self, off, size, enc):
         self.f.seek(off)
@@ -193,6 +233,8 @@ class Pak:
         return e
 
     def read(self, path: str) -> bytes:
+        if self.old is not None:
+            return self._read_old_entry(self.old[path])
         e = self._entry(path)
         out = bytearray()
         remaining = e.raw_size

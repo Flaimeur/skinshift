@@ -548,13 +548,16 @@ def render_mesh(pts, tris, yaw=1.5708, pitch=0.0, size=640, zoom=1.0, bg=(20, 22
 
 # ----------------------------------------------------------------------------------------------- mods folder
 def list_mods(mods_dir: str) -> dict:
-    """base name -> {'pak': .., 'utoc': .., 'ucas': ..} for every active mod in ~mods (any content)."""
+    """base name -> {'pak': .., 'utoc': .., 'ucas': ..} for every mod in ~mods, switched off ones included
+    (their .bak_repak stands for the .pak), so a mod can be looked at before turning it on."""
     out = {}
     if not os.path.isdir(mods_dir):
         return out
     for f in os.listdir(mods_dir):
         b, e = os.path.splitext(f)
         e = e.lower().lstrip('.')
+        if e in ('bak_repak', 'disabled'):
+            e = 'pak'
         if e in ('pak', 'utoc', 'ucas'):
             out.setdefault(b, {})[e] = os.path.join(mods_dir, f)
     # a lone 416-byte pak with no utoc holds nothing

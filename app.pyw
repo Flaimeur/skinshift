@@ -60,8 +60,13 @@ def load_json(path, default):
 
 
 def pretty_mod_name(base: str) -> str:
-    s = re.sub(r'_\d+_P$', '', base)
+    s = re.sub(r'_P$', '', re.sub(r'_\d+_P$', '', base))
     s = re.sub(r'_to_\d{7}$', '', s)
+    while True:                         # sort prefixes modders add: "!", "z_", "A_", "1111"
+        n = re.sub(r'^(?:[!~#]+|[A-Za-z]_(?=[A-Z0-9])|\d+(?=[A-Z])|\d{4}_(?=[A-Z]))', '', s)
+        if n == s or not n:
+            break
+        s = n
     s = re.sub(r'[_\-]+', ' ', s).strip()
     s = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', s)
     s = ' '.join(w[:1].upper() + w[1:] if w.islower() else w for w in s.split())
@@ -76,7 +81,7 @@ ICONS = {
     '⚙': 0xE713, '🔍': 0xE721, '⌕': 0xE721, '📁': 0xE8B7, '⟳': 0xE72C, '↺': 0xE72C, '⟲': 0xE72C, '＋': 0xE710,
     '📦': 0xE7B8, '▶': 0xE768, '⚠': 0xE7BA, '☆': 0xE734, '★': 0xE735, '✎': 0xE70F, '🖼': 0xE91B, '⋯': 0xE712,
     '✓': 0xE73E, '✔': 0xE73E, '🏷': 0xE8EC, '🗑': 0xE74D, '💾': 0xE74E, '⇄': 0xE8AB, '⏳': 0xE823, '📋': 0xE77F,
-    '📄': 0xE8A5, '➜': 0xE72A, '✕': 0xE711, '🎨': 0xE790, '👗': 0xE771, '👕': 0xE77B, '🎽': 0xE716,
+    '📄': 0xE8A5, '🔊': 0xE767, '➜': 0xE72A, '✕': 0xE711, '🎨': 0xE790, '👗': 0xE771, '👕': 0xE77B, '🎽': 0xE716,
     '☑': 0xE73A, '☐': 0xE739,
 }
 _ICON_FONT = next((f for f in (r'C:\Windows\Fonts\SegoeIcons.ttf', r'C:\Windows\Fonts\segmdl2.ttf') if os.path.exists(f)), None)
@@ -1597,24 +1602,28 @@ class ModsManager(tk.Frame):
 
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill='x', padx=24, pady=(14, 8))
+        self.bar = bar
         self.chips = tk.Frame(bar, bg=BG)
         self.chips.pack(side='left')
-        b = Button(bar, '📁', lambda: self.app.open_folder(self.mods_dir()), primary=False, width=38, height=32,
+        tools = self.tools = tk.Frame(bar, bg=BG)
+        tools.pack(side='right')
+        bar.bind('<Configure>', lambda e: self.after_idle(self._fit_bar))
+        b = Button(tools, '📁', lambda: self.app.open_folder(self.mods_dir()), primary=False, width=38, height=32,
                    font_size=10, bg=BG)
         b.pack(side='right')
         Tooltip(b, 'Ouvrir le dossier ~mods')
-        b = Button(bar, '⟳', lambda: self.scan(force=True), primary=False, width=38, height=32, font_size=11, bg=BG)
+        b = Button(tools, '⟳', lambda: self.scan(force=True), primary=False, width=38, height=32, font_size=11, bg=BG)
         b.pack(side='right', padx=(8, 6))
         Tooltip(b, 'Relire tes mods')
-        b = Button(bar, '📦  Packs', None, primary=False, width=100, height=32, font_size=9, bg=BG)
+        b = Button(tools, '📦  Packs', None, primary=False, width=100, height=32, font_size=9, bg=BG)
         b.command = lambda b=b: self.packs_menu(b)
         b.pack(side='right', padx=(6, 0))
         Tooltip(b, 'Packs de mods : enregistre les mods actifs et remets-les d\'un clic')
-        b = Button(bar, '＋  Importer', None, primary=False, width=120, height=32, font_size=9, bg=BG)
+        b = Button(tools, '＋  Importer', None, primary=False, width=120, height=32, font_size=9, bg=BG)
         b.command = lambda b=b: self.import_menu(b)
         b.pack(side='right', padx=(6, 0))
         Tooltip(b, 'Ajouter des mods : archives .zip / .7z / .rar, dossiers ou fichiers .pak / .utoc / .ucas')
-        sb = tk.Frame(bar, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        sb = tk.Frame(tools, bg=CARD, highlightthickness=1, highlightbackground=LINE)
         sb.pack(side='right', padx=8)
         tk.Label(sb, text='⌕', bg=CARD, fg=MUTED, font=(FONT, 12)).pack(side='left', padx=(8, 4))
         ent = tk.Entry(sb, textvariable=self.q_var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat', width=24,
@@ -1640,15 +1649,32 @@ class ModsManager(tk.Frame):
         self.foot = tk.Label(self, text='', bg=BG, fg=FAINT, font=(FONT, 8), anchor='w', justify='left')
         # (no footer: the help line under the list was not needed)
 
+    def _fit_bar(self):
+        """Chips and tools on one row when they fit, else the tools go on a row of their own."""
+        if not self.winfo_exists():
+            return
+        need = self.chips.winfo_reqwidth() + self.tools.winfo_reqwidth() + 16
+        two = self.bar.winfo_width() > 1 and self.bar.winfo_width() < need
+        if two != getattr(self, '_two_rows', None):
+            self._two_rows = two
+            self.tools.pack_forget()
+            if two:
+                self.tools.pack(side='bottom', anchor='e', pady=(8, 0), before=self.chips)
+            else:
+                self.tools.pack(side='right', before=self.chips)
+
     def _chips(self):
         for c in self.chips.winfo_children():
             c.destroy()
-        for key, text in (('outfits', '👗  Tenues'), ('files', '📄  Tous les fichiers')):
+        n_snd = sum(bool(e.audio) for e in self.entries.values())
+        for key, text in (('outfits', '👗  Tenues'), ('sounds', f'🔊  Sons  {n_snd}'), ('files', '📄  Tous les fichiers')):
             sel = key == self.view
             lbl = tk.Label(self.chips, text=text, bg=TEXT if sel else CARD, fg=BG if sel else MUTED,
                            font=(FONT, 9, 'bold'), padx=12, pady=5, cursor='hand2')
             lbl.pack(side='left', padx=(0, 6))
             lbl.bind('<Button-1>', lambda e, k=key: self.set_view(k))
+        if self.view == 'sounds':
+            return
         if self.view != 'files':
             tk.Frame(self.chips, bg=LINE, width=2, height=24).pack(side='left', padx=(6, 12))
             n = len(self.favs())
@@ -1692,8 +1718,7 @@ class ModsManager(tk.Frame):
                 return f'{self.app.hero_name(o.hero)} · d\'origine'
             return f'{sk} · d\'origine'
         n = self.app.mod_label(o.wear.base)
-        for s in (' → skin de base', ' (fichier principal)'):
-            n = n.replace(s, '')
+        n = re.sub(r' → [^→]+$', '', n).replace(' (fichier principal)', '')   # the card already says « sur : … »
         hero = self.app.hero_name(o.hero)
         return n[len(hero) + 3:] if n.startswith(hero + ' · ') else n
 
@@ -1806,7 +1831,8 @@ class ModsManager(tk.Frame):
         photo = self._picture(path, w, h, waiting=base is not None and path is None and base not in self.thumb_failed
                               and not o.recolor, blur=self.blurred(o.key))
         pic = ink.image(x + cw / 2, top + h / 2, photo, 'center')
-        ink.bind([pic], dbl=lambda e: self.pick_picture(o), menu=menu)
+        ink.bind([pic], click=lambda e: self.zoom_picture(o), menu=menu,
+                 tip='Clic : voir en grand (molette pour zoomer) · clic droit : ajouter des images')
         if base:
             self.pics.setdefault(base, []).append((pic, w, h))
         if len(gallery) > 1:                    # several pictures: arrows + counter, changed in place
@@ -1916,6 +1942,12 @@ class ModsManager(tk.Frame):
         self.opt_rows.setdefault(a.base, []).append((box, lbl, bp))
         return max(ink.bottom(lbl), y + bp + 2) + 3
 
+    def zoom_picture(self, o):
+        g = self.gallery(o)
+        if not g:
+            return self.pick_picture(o)
+        ImageViewer(self, g, self.pic_idx.get(o.key, 0) % len(g), self.outfit_name(o))
+
     def _toggle_colors(self, key):
         self.show_colors ^= {key}
         self.fill()
@@ -1958,7 +1990,22 @@ class ModsManager(tk.Frame):
         if waiting:
             d.text((w / 2, h / 2), 'Aperçu 3D en préparation…', fill='#8b91a3', anchor='mm', font=fnt)
         elif not path:
-            d.text((w / 2, h / 2), 'Pas d\'aperçu : clic droit › Ajouter des images', fill='#5d6273', anchor='mm', font=fnt)
+            # a picture placeholder: frame with a mountain and a sun, then what to do
+            s = max(1.0, self.app.scale)
+            bw, bh = int(54 * s), int(40 * s)
+            x0, y0 = (w - bw) // 2, h // 2 - bh - int(6 * s)
+            col = '#3a3f4e'
+            d.rounded_rectangle((x0, y0, x0 + bw, y0 + bh), radius=int(6 * s), outline=col, width=max(2, int(2 * s)))
+            d.polygon([(x0 + 8 * s, y0 + bh - 7 * s), (x0 + 22 * s, y0 + 16 * s), (x0 + 32 * s, y0 + 27 * s),
+                       (x0 + 38 * s, y0 + 21 * s), (x0 + bw - 8 * s, y0 + bh - 7 * s)], fill=col)
+            r = 4 * s
+            d.ellipse((x0 + bw - 17 * s - r, y0 + 12 * s - r, x0 + bw - 17 * s + r, y0 + 12 * s + r), fill=col)
+            d.text((w / 2, h / 2 + 8 * s), 'Pas encore d\'image', fill='#8b91a3', anchor='mm', font=fnt)
+            try:
+                small = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', max(10, int(11 * self.app.scale)))
+            except Exception:
+                small = fnt
+            d.text((w / 2, h / 2 + 28 * s), 'clic droit › Ajouter des images', fill='#5d6273', anchor='mm', font=small)
         photo = ImageTk.PhotoImage(im)
         self.app.img.cache[key] = photo
         return photo
@@ -2725,9 +2772,109 @@ class ModsManager(tk.Frame):
         self._fill_pending = False
         if not self.winfo_exists():
             return
+        self.after_idle(self._fit_bar)
         if self.view == 'outfits':
             return self.fill_outfits()
+        if self.view == 'sounds':
+            return self.fill_sounds()
         return self.fill_files()
+
+    # ------------------------------------------------------------ sounds view
+    def fill_sounds(self):
+        keep = self._begin_draw()
+        self._chips()
+        ink, c = self.ink, self.list.canvas
+        W = self._layout()[0]
+        q = self.q_var.get().strip().lower()
+        mods = [e for e in self.entries.values() if e.complete and e.audio
+                and (not q or q in (self.app.mod_label(e.base) + ' ' + self.app.hero_name(e.hero)).lower())]
+        groups = {}
+        for e in mods:
+            groups.setdefault(e.hero or 'zz', []).append(e)
+        y = 0
+        t = ink.text(0, 6, 'Chaque pack remplace des sons du jeu (voix d\'un héros, effets…). Un seul pack à la fois '
+                     'par banque de sons : en activer un coupe les autres. Clique « Écouter » pour entendre ce qu\'il contient.',
+                     (FONT, 9), MUTED, width=W)
+        y = ink.bottom(t) + 4
+        for k in sorted(groups, key=lambda h: '~' if h == 'zz' else self.app.hero_name(h).lower()):
+            y += 14
+            if k == 'zz':
+                ink.text(0, y + 15, 'AUTRES SONS', (FONT_TITLE, 12), TEXT, anchor='w'); y += 30
+            else:
+                pic = self.app.img.get(self.app.assets.hero_pic(k), 30, 8, self.app.hero_name(k))
+                ink.image(0, y, pic)
+                ink.text(40, y + pic.height() / 2, self.app.hero_name(k).upper(), (FONT_TITLE, 12), TEXT, anchor='w')
+                y += pic.height()
+            y += 4
+            for e in sorted(groups[k], key=lambda e: (not e.enabled, self.app.mod_label(e.base).lower())):
+                y = self._draw_sound(e, y, W) + 6
+        if not mods:
+            y = ink.bottom(ink.text(W / 2, y + 40, 'Aucun pack audio dans ~mods.' if not q else 'Aucun pack audio ne correspond.',
+                                    (FONT, 10), MUTED, anchor='n'))
+        self._end_draw(keep, y)
+
+    def _draw_sound(self, e, y, W):
+        c, ink = self.list.canvas, self.ink
+        rv = mr_manage.sound_rivals(self.entries, e)
+        clash = e.enabled and any(o.enabled for o in rv)
+        bg = ink.rect(0, y, W, y + 10, CARD, WARN if clash else CARD, 1)
+        ink.bind([bg], menu=lambda ev: self._outfit_menu(self.mod_ref(e), ev))
+        ic = ink.icon(16, y + 14, '🔊', _font_px(c, (FONT, 18)), ACCENT if e.enabled else FAINT)
+        # right side: switch + listen
+        rx = W - 10
+        lab = 'Actif' if e.enabled else 'Off'
+        rx -= 48 + ink.font((FONT, 10)).measure(lab)
+        ink.switch(rx, y + 15, e.enabled, lab, lambda ev: self.toggle_sound(e))
+        rx -= 10 + 120
+        ink.button(rx, y + 10, 120, 32, '▶  Écouter', lambda ev: self.app.open_explorer(e.base),
+                   tip='Ouvre le pack : liste des sons, lecture de chacun')
+        mx, mw = 62, max(200, rx - 72)
+        nl = ink.text(mx, y + 10, self.app.mod_label(e.base), (FONT_D, 11, 'bold'), TEXT if e.enabled else MUTED)
+        ink.bind([nl], dbl=lambda ev: self.rename(e), tip='Double-clic : renommer')
+        px = c.bbox(nl)[2] + 8
+        langs = sorted({a['lang'] for a in e.audio if a['lang']})
+        for txt, fg, bgc in ([(l.upper(), MUTED, '#262a36') for l in langs]
+                             + [(tg.upper(), *self.tag_colors(tg)) for tg in self.tags_of(e.base)]
+                             + ([] if e.enabled else [('DÉSACTIVÉ', MUTED, '#262a36')])):
+            px = ink.pill(px, y + 13, txt, fg, bgc)[0] + 4
+        cy = c.bbox(nl)[3] + 3
+        what = []
+        for a in e.audio:
+            who = self.app.hero_name(a['hero']) if a['hero'] else ''
+            sk = f' · skin {self.app.skin_label(a["skin"])}' if a['skin'] else ''
+            what.append(f'{a["kind"]} de {who}{sk}' if who else f'{a["kind"]} ({a["bank"]})')
+        line = 'Remplace : ' + ', '.join(dict.fromkeys(what))
+        info = [f'{e.sounds} son(s) dans le pack' if e.sounds >= 0 else '', f'{e.size / 1e6:.1f} Mo']
+        cy = ink.bottom(ink.text(mx, cy, line, (FONT, 9), TEXT if e.enabled else MUTED, width=mw)) + 2
+        cy = ink.bottom(ink.text(mx, cy, '  ·  '.join(x for x in info if x), (FONT, 8), MUTED, width=mw)) + 2
+        if rv:
+            col = WARN if clash else FAINT
+            txt = ('⚠  Conflit : ' if clash else 'Un seul à la fois avec : ') + ', '.join(self.app.mod_label(o.base) for o in rv)
+            cy = ink.bottom(ink.text(mx, cy, txt, (FONT, 8, 'bold') if clash else (FONT, 8), col, width=mw)) + 2
+        bottom = max(cy + 8, y + 52)
+        c.coords(bg, 0, y, W, bottom)
+        return bottom
+
+    def toggle_sound(self, e):
+        """On: this pack and none of the others replacing the same sounds. Off: just this one."""
+        want = not e.enabled
+        try:
+            if want:
+                for o in mr_manage.sound_rivals(self.entries, e):
+                    if o.enabled:
+                        mr_manage.set_enabled(o, False)
+            mr_manage.set_enabled(e, want)
+        except mr_manage.ModLocked:
+            self.running = True
+            self._notice()
+            messagebox.showwarning(APP_NAME, 'Le jeu est ouvert et bloque ce fichier.\nFerme Marvel Rivals puis réessaie.', parent=self)
+        except (core.RetargetError, OSError) as ex:
+            messagebox.showerror(APP_NAME, str(ex), parent=self)
+        else:
+            self.changed = True
+            self.app.write(f'Mes mods : {e.base} {"activé" if want else "désactivé"}')
+        mr_manage.find_conflicts(self.entries)
+        self.fill()
 
     def fill_files(self):
         keep = self._begin_draw()
@@ -2965,6 +3112,86 @@ class ModsManager(tk.Frame):
 
 
 # ---------------------------------------------------------------- explorer window
+
+class ImageViewer(tk.Toplevel):
+    """A picture in large: wheel zooms around the pointer, drag moves it, ‹ › / arrow keys change picture."""
+
+    def __init__(self, master, paths, index=0, title=''):
+        super().__init__(master)
+        self.paths, self.i, self.name = paths, index, title
+        self.configure(bg=BG)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f'{int(sw * .7)}x{int(sh * .8)}+{int(sw * .15)}+{int(sh * .08)}')
+        try:
+            window_identity(self)
+        except Exception:
+            pass
+        self.c = tk.Canvas(self, bg='#0a0b0e', highlightthickness=0, cursor='fleur')
+        self.c.pack(fill='both', expand=True)
+        self.bar = tk.Label(self, bg=BG, fg=MUTED, font=(FONT, 9), pady=6)
+        self.bar.pack(fill='x')
+        self.c.bind('<Configure>', lambda e: self.fit())
+        self.c.bind('<MouseWheel>', self._wheel)
+        self.c.bind('<ButtonPress-1>', lambda e: setattr(self, '_last', (e.x, e.y)))
+        self.c.bind('<B1-Motion>', self._drag)
+        self.c.bind('<Double-Button-1>', lambda e: self.fit())
+        for k, d in (('<Left>', -1), ('<Right>', 1)):
+            self.bind(k, lambda e, d=d: self.step(d))
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.bind('<Key-0>', lambda e: self.fit())
+        self.focus_force()
+        self.load()
+
+    def load(self):
+        try:
+            self.im = Image.open(self.paths[self.i]).convert('RGB')
+        except Exception:
+            self.im = Image.new('RGB', (400, 300), '#14161d')
+        self.title(f'{APP_NAME} — {self.name}  ({self.i + 1} / {len(self.paths)})')
+        self.after_idle(self.fit)
+
+    def step(self, d):
+        if len(self.paths) > 1:
+            self.i = (self.i + d) % len(self.paths)
+            self.load()
+
+    def fit(self):
+        w, h = max(50, self.c.winfo_width()), max(50, self.c.winfo_height())
+        self.z = min(w / self.im.width, h / self.im.height)
+        self.ox, self.oy = (w - self.im.width * self.z) / 2, (h - self.im.height * self.z) / 2
+        self.draw()
+
+    def draw(self):
+        """Only the visible part is resampled, so zooming stays quick on big pictures."""
+        w, h = self.c.winfo_width(), self.c.winfo_height()
+        x0, y0 = max(0, -self.ox / self.z), max(0, -self.oy / self.z)
+        x1, y1 = min(self.im.width, (w - self.ox) / self.z), min(self.im.height, (h - self.oy) / self.z)
+        self.c.delete('all')
+        if x1 > x0 and y1 > y0:
+            crop = self.im.crop((int(x0), int(y0), int(x1) + 1, int(y1) + 1))
+            size = (max(1, int(crop.width * self.z)), max(1, int(crop.height * self.z)))
+            crop = crop.resize(size, Image.LANCZOS if self.z < 1 else Image.BILINEAR if self.z < 4 else Image.NEAREST)
+            self.ph = ImageTk.PhotoImage(crop)
+            self.c.create_image(self.ox + int(x0) * self.z, self.oy + int(y0) * self.z, image=self.ph, anchor='nw')
+        nav = '  ·  ‹ › images' if len(self.paths) > 1 else ''
+        self.bar.configure(text=f'{self.im.width}×{self.im.height}  ·  zoom {self.z * 100:.0f} %  ·  molette : zoom  ·  '
+                                f'glisser : déplacer  ·  double-clic : ajuster{nav}  ·  Échap : fermer')
+
+    def _wheel(self, e):
+        f = 1.25 if e.delta > 0 else 0.8
+        nz = max(0.05, min(16.0, self.z * f))
+        f = nz / self.z
+        self.ox, self.oy = e.x - (e.x - self.ox) * f, e.y - (e.y - self.oy) * f
+        self.z = nz
+        self.draw()
+
+    def _drag(self, e):
+        if not hasattr(self, '_last'):
+            self._last = (e.x, e.y)
+        self.ox += e.x - self._last[0]; self.oy += e.y - self._last[1]
+        self._last = (e.x, e.y)
+        self.draw()
+
 
 class Explorer(tk.Toplevel):
     """Look inside any mod in ~mods: 3D models, textures, UI images, sounds, materials and data files."""

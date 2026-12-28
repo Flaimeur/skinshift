@@ -19,6 +19,26 @@ CACHE_FILE = os.path.join(HERE, 'mods_cache.json')
 OFF_EXTS = ('.bak_repak', '.disabled')
 GAME_EXE = 'Marvel-Win64-Shipping.exe'
 _SKIN_RE = re.compile(r'/Characters/(\d{4})/(\d{7})/')
+_AUDIO_RE = re.compile(r'(?i)wwiseaudio/(?:(.+)/)?([^/]+)\.(bnk|wem)$')
+LANGS = {'english(us)': 'anglais', 'french(france)': 'français', 'japanese': 'japonais', 'chinese': 'chinois',
+         'korean': 'coréen', 'spanish(spain)': 'espagnol', 'german': 'allemand'}
+
+
+def audio_parts(paths) -> list[dict]:
+    """What the sound files of a mod replace: [{bank, lang, kind, hero, skin}] (Wwise banks of the game)."""
+    out = []
+    for p in paths:
+        m = _AUDIO_RE.search(p.replace('\\', '/'))
+        if not m:
+            continue
+        folder, bank, ext = m.groups()
+        lang = LANGS.get((folder or '').split('/')[-1].lower(), folder or '')
+        v = re.match(r'(?i)bnk_(vo|sfx|bgm|amb)_?(\d{4})(\d{3})?', bank)
+        kind = {'vo': 'voix', 'sfx': 'effets sonores', 'bgm': 'musique', 'amb': 'ambiance'}.get(v.group(1).lower() if v else '', 'sons')
+        hero = v.group(2) if v else ''
+        skin = v.group(2) + v.group(3) if v and v.group(3) else ''
+        out.append(dict(bank=bank, lang=lang, kind=kind, hero=hero, skin=skin, path=p))
+    return out
 
 
 class ModLocked(Exception):
@@ -41,10 +61,12 @@ class Entry:
     ids: dict = field(default_factory=dict)        # package id -> path, for every package it ships
     mesh_imports: set = field(default_factory=set) # package ids its 3D models import
     needs: list = field(default_factory=list)      # other mods its 3D models take materials etc. from
+    audio: list = field(default_factory=list)      # sound banks it replaces (audio_parts)
+    sounds: int = -1                               # sounds inside those banks (-1: not counted)
 
     @property
     def hero(self) -> str:
-        hs = sorted({h for h, _ in (self.mesh_skins or self.skins)})
+        hs = sorted({h for h, _ in (self.mesh_skins or self.skins)} or {a['hero'] for a in self.audio if a['hero']})
         return hs[0] if len(hs) == 1 else ''
 
     @property
@@ -146,6 +168,31 @@ class Scanner:
         ids, imps = self.cache[key]
         return {int(k): v for k, v in ids.items()}, set(imps)
 
+    def _sound_count(self, e: Entry) -> int:
+        """Number of sounds in the banks of a classic .pak sound mod (cached)."""
+        if not e.legacy:
+            return -1
+        src = e.files.get('.pak') or next(e.files[x] for x in OFF_EXTS if x in e.files)
+        st = os.stat(src)
+        key = f'snd|{e.base}|{st.st_size}|{int(st.st_mtime)}'
+        if key not in self.cache:
+            import mr_pak, mr_explore
+            n = 0
+            try:
+                pk = mr_pak.Pak(src, self.oodle)
+                try:
+                    for p in pk.entries:
+                        if p.lower().endswith('.bnk'):
+                            n += len(mr_explore.bank_sounds(pk.read(p)))
+                        elif p.lower().endswith('.wem'):
+                            n += 1
+                finally:
+                    pk.close()
+            except Exception:
+                n = -1
+            self.cache[key] = n
+        return self.cache[key]
+
     def read(self, e: Entry):
         if not e.complete:
             return
@@ -163,6 +210,9 @@ class Scanner:
             s = _SKIN_RE.search('/' + p)
             if s:
                 e.skins.add((s.group(1), s.group(2)))
+        e.audio = audio_parts(e.paths)
+        if e.audio:
+            e.sounds = self._sound_count(e)
         low = ' '.join(e.paths).lower()
         if e.mesh_skins:
             e.kind = 'skin'
@@ -281,7 +331,9 @@ def _tokens(base: str) -> set[str]:
 def main_of(entries: dict[str, Entry], e: Entry) -> Entry | None:
     """For a mod SkinShift moved to another skin (X_to_<skin>_..._P), the original X it relies on."""
     m = re.match(r'(.+)_to_\d{7}(_\d+_P)$', e.base)
-    return entries.get(m.group(1) + m.group(2)) if m else None
+    if not m:
+        return None
+    return entries.get(m.group(1) + m.group(2)) or entries.get(m.group(1))   # originals named "X_P" (no number)
 
 
 def addon_mains(entries: dict[str, Entry], a: Entry) -> list[Entry]:
@@ -507,6 +559,13 @@ def wear(entries: dict[str, Entry], o: Outfit) -> list[str]:
     if o.recolor:
         set_enabled(o.wear, True)
     return off
+
+
+def sound_rivals(entries: dict[str, Entry], e: Entry) -> list[Entry]:
+    """Other sound mods replacing one of the same banks: the game plays only one of them."""
+    mine = {(a['bank'].lower(), a['lang']) for a in e.audio}
+    return [o for o in entries.values() if o is not e and o.complete
+            and mine & {(a['bank'].lower(), a['lang']) for a in o.audio}]
 
 
 def option_clashes(entries: dict[str, Entry], a: Entry, pool: list[Entry]) -> list[Entry]:
