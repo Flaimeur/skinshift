@@ -40,6 +40,8 @@ of the same hero, for example the default skin, and creates a new small mod for 
   - **Packs**: save the mods that are switched on as a named pack and switch back to it in one click.
   - **Tags** (NSFW or your own) shown on cards, with a tag filter and options to hide or blur NSFW pictures.
   - Only one SkinShift window runs at a time; opening it again brings the existing window to the front.
+  - **Delete** an outfit or mod (⋯ menu): files go to the Windows Recycle Bin, together with what only it needs (its
+    original mod, moved versions relying on it, its add-ons) after a confirmation listing them.
 
 ## Requirements
 - Windows, Python 3.12+ with tkinter, and Pillow (`pip install pillow`).

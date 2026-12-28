@@ -1820,6 +1820,57 @@ class ModsManager(tk.Frame):
         Button(bar, 'Annuler', w.destroy, primary=False, width=110, height=38, font_size=10, bg=BG).pack(side='right', padx=8)
         ent.focus_set()
 
+    # ------------------------------------------------------------ deleting
+    def delete_item(self, e, o=None):
+        """Delete a mod (and what only it needs) to the Recycle Bin, after asking."""
+        es = self.entries
+        gone = [e]
+        name = self.outfit_name(o) if o is not None and not hasattr(o, 'entry') else self.app.mod_label(e.base)
+        extra = []
+        # versions moved by SkinShift that rely on this mod would stop working
+        moved = [x for x in es.values() if x is not e and mr_manage.main_of(es, x) is e]
+        # the original this moved version relies on, if nothing else uses it
+        main = mr_manage.main_of(es, e)
+        main_alone = main is not None and not any(x is not e and mr_manage.main_of(es, x) is main for x in es.values())
+        addons = [a for a in es.values() if not a.mesh_skins and a.complete
+                  and {m.base for m in mr_manage.addon_mains(es, a)} & ({e.base} | ({main.base} if main_alone else set()))]
+        lines = [f'Supprimer « {name} » ?', '', 'Les fichiers vont dans la Corbeille : tu peux les récupérer.']
+        if moved:
+            lines += ['', f'{len(moved)} version(s) déplacée(s) par SkinShift ont besoin de ce mod et seront supprimées aussi :']
+            lines += [f'  • {self.app.mod_label(x.base)}' for x in moved]
+            gone += moved
+        if main_alone:
+            ans = messagebox.askyesnocancel(APP_NAME, f'Cette tenue a été déplacée depuis « {self.app.mod_label(main.base)} ».\n\n'
+                                            'Supprimer aussi ce mod d\'origine ? (il ne sert qu\'à cette tenue)', parent=self)
+            if ans is None:
+                return
+            if ans:
+                gone.append(main)
+                lines += ['', f'Avec son mod d\'origine : {self.app.mod_label(main.base)}']
+        extra = [a for a in addons if a not in gone]
+        if extra:
+            lines += ['', 'Ses options seront supprimées aussi :'] + [f'  • {self.app.mod_label(a.base)}' for a in extra]
+            gone += extra
+        if not messagebox.askyesno(APP_NAME, '\n'.join(lines), icon='warning', parent=self):
+            return
+        if self._guard(lambda: mr_manage.delete_mods(es, gone)) is None:
+            return
+        s = self.app.settings
+        keys = {x.base for x in gone}
+        for k in ('mod_labels', 'outfit_names', 'tags'):
+            for b in keys:
+                s.get(k, {}).pop(b, None)
+        s['fav_outfits'] = [f for f in s.get('fav_outfits', []) if f.removeprefix('mod:') not in keys]
+        for pk in s.get('packs', {}).values():
+            pk[:] = [b for b in pk if b not in keys]
+        self.app.save_settings()
+        for b in keys:
+            mr_thumbs.remove_user_picture(b)
+            mr_thumbs.remove_user_picture('mod_' + b)
+        mr_manage.find_conflicts(es)
+        self.app.status_var.set(f'{len(gone)} mod(s) mis à la Corbeille')
+        self.fill()
+
     # ------------------------------------------------------------ mod packs
     def packs(self):
         return self.app.settings.setdefault('packs', {})
@@ -2074,6 +2125,10 @@ class ModsManager(tk.Frame):
         if o.picture_base:
             m.add_separator()
             m.add_command(label='🔍  Voir le contenu du mod', command=lambda: self.app.open_explorer(o.picture_base))
+        target = getattr(o, 'entry', None) or getattr(o, 'wear', None)
+        if target is not None:
+            m.add_separator()
+            m.add_command(label='🗑  Supprimer (vers la Corbeille)…', command=lambda: self.delete_item(target, o))
         if event is not None:
             x, y = event.x_root, event.y_root
         else:

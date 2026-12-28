@@ -580,3 +580,32 @@ def import_mods(paths: list[str], mods_dir: str, add_picture=None):
         return installed, skipped, problems
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------------------- deleting
+def to_recycle_bin(paths: list[str]):
+    """Send files to the Windows Recycle Bin (they can be restored from there)."""
+    import ctypes
+    from ctypes import wintypes
+    paths = [os.path.abspath(p) for p in paths if os.path.exists(p)]
+    if not paths:
+        return
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [('hwnd', wintypes.HWND), ('wFunc', wintypes.UINT), ('pFrom', wintypes.LPCWSTR),
+                    ('pTo', wintypes.LPCWSTR), ('fFlags', ctypes.c_uint16), ('fAnyOperationsAborted', wintypes.BOOL),
+                    ('hNameMappings', ctypes.c_void_p), ('lpszProgressTitle', wintypes.LPCWSTR)]
+    op = SHFILEOPSTRUCTW(None, 3, '\0'.join(paths) + '\0\0', None, 0x0040 | 0x0010 | 0x0004 | 0x0400, False, None, None)
+    # FO_DELETE, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    r = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if r != 0 or op.fAnyOperationsAborted or any(os.path.exists(p) for p in paths):
+        raise ModLocked('fichiers bloqués (le jeu est peut-être ouvert)')
+
+
+def delete_mods(entries: dict[str, Entry], es: list[Entry]) -> list[str]:
+    """Move these mods' files to the Recycle Bin and forget them."""
+    files = [p for e in es for p in e.files.values()]
+    to_recycle_bin(files)
+    for e in es:
+        entries.pop(e.base, None)
+    return [e.base for e in es]
