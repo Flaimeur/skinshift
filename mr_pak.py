@@ -217,6 +217,8 @@ class Pak:
         e.offset = r.u32() if bits & (1 << 31) else r.u64()
         e.raw_size = r.u32() if bits & (1 << 30) else r.u64()
         e.size = (r.u32() if bits & (1 << 29) else r.u64()) if e.method else e.raw_size
+        if e.method and not e.block_size:     # a single block may leave its size out: it is the whole file
+            e.block_size = e.raw_size
         header = 8 + 8 + 8 + 4 + 20 + (4 + 16 * nblocks if e.method else 0) + 1 + 4
         e.blocks = []
         if nblocks:

@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import re
+import struct
 import subprocess
 from dataclasses import dataclass, field
 
@@ -22,6 +23,23 @@ _SKIN_RE = re.compile(r'/Characters/(\d{4})/(\d{7})/')
 _AUDIO_RE = re.compile(r'(?i)wwiseaudio/(?:(.+)/)?([^/]+)\.(bnk|wem)$')
 LANGS = {'english(us)': 'anglais', 'french(france)': 'français', 'japanese': 'japonais', 'chinese': 'chinois',
          'korean': 'coréen', 'spanish(spain)': 'espagnol', 'german': 'allemand'}
+
+
+def _ue4_pak(path) -> bool:
+    """A pak of version 1-4 (Unreal Engine 4): written for a far older game, its 3D models crash the game now."""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(-44, 2)
+            magic, ver = struct.unpack('<II', f.read(8))
+        return magic == 0x5A6F12E1 and ver < 5
+    except (OSError, struct.error):
+        return False
+
+
+def is_outdated(entries: dict, e) -> bool:
+    """The mod, or the original a moved copy was made from, is an Unreal Engine 4 mod."""
+    m = main_of(entries, e)
+    return e.outdated or bool(m and m.outdated)
 
 
 def audio_parts(paths) -> list[dict]:
@@ -52,6 +70,7 @@ class Entry:
     enabled: bool
     complete: bool
     legacy: bool = False             # classic .pak mod (no .utoc)
+    outdated: bool = False           # made for Unreal Engine 4 (pak v1-v4): its models crash today's game
     paths: list = field(default_factory=list)
     mesh_skins: set = field(default_factory=set)   # {(hero, skin)} whose 3D models it replaces
     skins: set = field(default_factory=set)        # {(hero, skin)} it touches in any way
@@ -109,7 +128,8 @@ def find(mods_dir: str) -> dict[str, Entry]:
         else:
             legacy = bool(pak) and os.path.getsize(pak) > 4096
             complete = legacy
-        out[b] = Entry(base=b, files=fs, enabled=on, complete=complete, legacy=legacy)
+        out[b] = Entry(base=b, files=fs, enabled=on, complete=complete, legacy=legacy,
+                       outdated=legacy and _ue4_pak(pak))
     return out
 
 
@@ -289,8 +309,26 @@ def find_conflicts(entries: dict[str, Entry]):
         e.conflicts.sort(key=lambda c: (c[1] != 'model', c[0].lower()))
 
 
+def sync_state(e: Entry):
+    """Read the mod's real state from the disk (it may have changed behind our back)."""
+    base = next(iter(e.files.values()), None)
+    if not base:
+        return
+    stem = os.path.join(os.path.dirname(base), e.base)
+    on = os.path.exists(stem + '.pak')
+    off = next((stem + x for x in OFF_EXTS if os.path.exists(stem + x)), None)
+    if on and not off:
+        for x in OFF_EXTS:
+            e.files.pop(x, None)
+        e.files['.pak'] = stem + '.pak'; e.enabled = True
+    elif off and not on:
+        e.files.pop('.pak', None)
+        e.files[os.path.splitext(off)[1].lower()] = off; e.enabled = False
+
+
 def set_enabled(e: Entry, on: bool):
     """Switch a mod on (.bak_repak -> .pak) or off (.pak -> .bak_repak)."""
+    sync_state(e)
     if e.enabled == on:
         return
     if on:
@@ -377,6 +415,23 @@ def use_only(entries: dict[str, Entry], e: Entry) -> list[str]:
                 and {h for h, _ in a.skins} == {hero} and mine & set(a.paths)
                 and not {m.base for m in addon_mains(entries, a)} & keep):
             gone[a.base] = a
+    # custom colours of the skin this outfit goes on: "Porter" means this outfit only
+    if e.mesh_skins:
+        for r in _recolors_on(entries, wear_skin(e)):
+            if r.base not in keep:
+                gone.setdefault(r.base, r)
+    # an original that an outfit staying on (on another skin) relies on, for its model or its materials, stays on
+    changed = True
+    while changed:
+        changed = False
+        for x in entries.values():
+            if not (x.enabled or x.base in keep) or x.base in gone:
+                continue
+            m = main_of(entries, x)
+            for b in ([m.base] if m else []) + list(x.needs):
+                if b in gone:
+                    del gone[b]
+                    changed = True
     off = []
     for o in gone.values():
         if o.enabled:
@@ -531,10 +586,74 @@ def _recolors_on(entries, skin) -> list[Entry]:
 def worn(entries: dict[str, Entry], o: Outfit) -> bool:
     if o.wear is None:
         return not _mesh_outfit_on(entries, o.skin) and not _recolors_on(entries, o.skin)
-    if o.recolor:
-        return o.wear.enabled and not _mesh_outfit_on(entries, o.skin)
+    if o.recolor:            # still on next to another outfit (Activer en plus): it is worn too
+        return o.wear.enabled and (o.main is None or o.main.enabled)
     return (o.wear.enabled and (o.main is None or o.main.enabled)
             and all(entries[b].enabled for b in o.wear.needs if b in entries))
+
+
+def wear_also(entries: dict[str, Entry], o: Outfit) -> list[str]:
+    """Switch this outfit on as well, keeping whatever is on (the user's choice, even if they clash).
+    Returns the names switched on."""
+    on = []
+    for x in [entries[b] for b in o.wear.needs if b in entries] + [o.main, o.wear]:
+        if x is not None and not x.enabled:
+            set_enabled(x, True)
+            on.append(x.base)
+    return on
+
+
+def take_off(entries: dict[str, Entry], o: Outfit) -> list[str]:
+    """Switch this outfit off. Its original goes off too, unless another mod that stays on relies on it."""
+    off = []
+    if o.wear.enabled:
+        set_enabled(o.wear, False)
+        off.append(o.wear.base)
+    m = o.main
+    if m is not None and m.enabled:
+        used = any(x.enabled and x is not m and (main_of(entries, x) is m or m.base in x.needs)
+                   for x in entries.values())
+        if not used:
+            set_enabled(m, False)
+            off.append(m.base)
+    return off
+
+
+def pack_on(entries: dict[str, Entry], names) -> dict:
+    """Switch a mod pack on next to the usual mods. Only the usual mods that replace the same game files are
+    paused. Returns what pack_off needs to put things back exactly as they were."""
+    mine = [entries[b] for b in names if b in entries and entries[b].complete]
+    mine_set = {e.base for e in mine}
+    files = {p for e in mine for p in e.paths}
+    was_on = sorted(e.base for e in mine if e.enabled)
+    paused = sorted(e.base for e in entries.values()
+                    if e.enabled and e.complete and e.base not in mine_set and files.intersection(e.paths))
+    for b in paused:
+        set_enabled(entries[b], False)
+    extra = []
+    for e in mine:
+        for b in e.needs:
+            if b in entries and not entries[b].enabled:
+                set_enabled(entries[b], True)
+                extra.append(b)
+        if not e.enabled:
+            set_enabled(e, True)
+    return {'paused': paused, 'was_on': was_on, 'extra': extra}
+
+
+def pack_off(entries: dict[str, Entry], names, state: dict | None) -> list[str]:
+    """Switch a pack off and give back the usual mods it paused. Returns those mods."""
+    state = state or {}
+    keep = set(state.get('was_on', []))
+    for b in list(names) + state.get('extra', []):
+        if b in entries and entries[b].enabled and b not in keep:
+            set_enabled(entries[b], False)
+    back = []
+    for b in state.get('paused', []):
+        if b in entries and not entries[b].enabled:
+            set_enabled(entries[b], True)
+            back.append(b)
+    return back
 
 
 def wear(entries: dict[str, Entry], o: Outfit) -> list[str]:

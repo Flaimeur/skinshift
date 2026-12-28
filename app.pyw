@@ -1618,7 +1618,7 @@ class ModsManager(tk.Frame):
         b = Button(tools, '📦  Packs', None, primary=False, width=100, height=32, font_size=9, bg=BG)
         b.command = lambda b=b: self.packs_menu(b)
         b.pack(side='right', padx=(6, 0))
-        Tooltip(b, 'Packs de mods : enregistre les mods actifs et remets-les d\'un clic')
+        Tooltip(b, 'Packs de mods : importe un modpack, active-le ou désactive-le sans perdre tes mods habituels')
         b = Button(tools, '＋  Importer', None, primary=False, width=120, height=32, font_size=9, bg=BG)
         b.command = lambda b=b: self.import_menu(b)
         b.pack(side='right', padx=(6, 0))
@@ -1801,9 +1801,8 @@ class ModsManager(tk.Frame):
         ink.image(0, y, pic)
         ph = pic.height()
         t = ink.text(44, y + ph / 2, self.app.hero_name(hero).upper(), (FONT_TITLE, 14), TEXT, anchor='w')
-        n_skins = len({o.skin for o in lst})
         ink.text(self.list.canvas.bbox(t)[2] + 12, y + ph / 2,
-                 f'{len(lst)} tenue(s)  ·  une seule portée à la fois' + (' par skin' if n_skins > 1 else ''),
+                 f'{len(lst)} tenue(s)  ·  une portée par skin (clic droit › Activer en plus pour en cumuler)',
                  (FONT, 9), MUTED, anchor='w')
         known = hero in self.app.settings.get('owned_skins', {})
         n_own = len(self.app.settings.get('owned_skins', {}).get(hero, [])) + 1
@@ -1881,6 +1880,8 @@ class ModsManager(tk.Frame):
         pills += [(tg.upper(), *self.tag_colors(tg)) for tg in self.tags_of(o.key)]
         if o.locked:
             pills.append(('SKIN QUE TU N\'AS PAS', 'white', ACCENT_DIM))
+        if o.wear is not None and mr_manage.is_outdated(self.entries, o.wear):
+            pills.append(('⚠ TROP VIEUX : FAIT PLANTER LE JEU', 'white', ACCENT))
         px, line_b = bx, cy
         for txt, fg, bgc in pills:
             if px > bx and px + ink.pill_width(txt) > bx + bw:
@@ -2063,6 +2064,13 @@ class ModsManager(tk.Frame):
         if o.wear is None or o.recolor:
             return []
         fam = {x.base for x in o.files} | {a.base for a in o.options}
+        for x in list(o.files):           # mods this outfit needs (it takes their materials) are on on purpose
+            fam |= set(x.needs)
+            m = mr_manage.main_of(self.entries, x)
+            if m:
+                fam |= set(m.needs)
+        fam |= {mm.base for mm in (mr_manage.main_of(self.entries, self.entries[b]) for b in list(fam) if b in self.entries) if mm}
+        fam |= {b for b, e in self.entries.items() if (mr_manage.main_of(self.entries, e) or e).base in fam}
         seen, res = set(), []
         for x in o.files:
             for r in mr_manage.rivals(self.entries, x):
@@ -2135,7 +2143,8 @@ class ModsManager(tk.Frame):
     def _auto_move(self):
         if not self.winfo_exists() or self.moving or self.view != 'outfits' or getattr(self, '_auto_wait', False):
             return
-        todo = [o for lst in self.outs.values() for o in lst if o.locked and o.key not in self.move_failed]
+        todo = [o for lst in self.outs.values() for o in lst if o.locked and o.key not in self.move_failed
+                and not mr_manage.is_outdated(self.entries, o.wear)]
         if todo:
             self._start_move(todo[0], auto=True)
 
@@ -2377,19 +2386,27 @@ class ModsManager(tk.Frame):
     def packs_menu(self, w):
         m = tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0, font=(FONT, 10))
         n_on = sum(e.enabled and e.complete for e in self.entries.values())
+        m.add_command(label='📥  Importer un modpack…  (archive .zip .7z .rar ou fichiers)', command=self.import_pack)
+        m.add_command(label='📥  Importer un modpack depuis un dossier…', command=lambda: self.import_pack(folder=True))
         m.add_command(label=f'💾  Enregistrer les {n_on} mods actifs comme pack…', command=self.save_pack)
         packs = self.packs()
+        live = self.app.settings.get('pack_on', {})
         if packs:
             m.add_separator()
         for name in sorted(packs, key=str.lower):
             have = [b for b in packs[name] if b in self.entries]
             sub = tk.Menu(m, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0, font=(FONT, 10))
-            sub.add_command(label='▶  Activer ce pack (et désactiver le reste)', command=lambda n=name: self.apply_pack(n))
+            if name in live:
+                sub.add_command(label='⏸  Désactiver ce pack (remettre mes mods habituels)', command=lambda n=name: self.pack_off(n))
+            else:
+                sub.add_command(label='▶  Activer ce pack (garder mes autres mods)', command=lambda n=name: self.pack_on(n))
+            sub.add_command(label='⏵  Activer seulement ce pack (et désactiver tout le reste)', command=lambda n=name: self.apply_pack(n))
             sub.add_command(label='✎  Renommer…', command=lambda n=name: self.rename_pack(n))
             sub.add_command(label='💾  Remplacer par les mods actifs', command=lambda n=name: self.save_pack(n))
             sub.add_command(label='🗑  Supprimer le pack', command=lambda n=name: self.delete_pack(n))
             miss = len(packs[name]) - len(have)
-            m.add_cascade(label=f'📦  {name}   ({len(have)} mods' + (f', {miss} manquant(s)' if miss else '') + ')', menu=sub)
+            m.add_cascade(label=('●  ' if name in live else '📦  ') + f'{name}   ({len(have)} mods' + (f', {miss} manquant(s)' if miss else '')
+                          + (')   ACTIF' if name in live else ')'), menu=sub)
         try:
             m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
         finally:
@@ -2426,14 +2443,62 @@ class ModsManager(tk.Frame):
             msg += f' {len(missing)} mod(s) du pack ne sont plus dans ~mods.'
         self.app.status_var.set(msg)
 
+    def pack_on(self, name):
+        names = self.packs().get(name, [])
+        res = self._guard(lambda: mr_manage.pack_on(self.entries, names))
+        mr_manage.find_conflicts(self.entries)
+        self.fill()
+        if res is None:
+            return
+        self.app.settings.setdefault('pack_on', {})[name] = res
+        self.app.save_settings()
+        msg = f'Pack « {name} » activé.'
+        if res['paused']:
+            msg += f' {len(res["paused"])} de tes mods en pause (mêmes fichiers) : ils reviennent quand tu désactives le pack.'
+        self.app.status_var.set(msg)
+
+    def pack_off(self, name):
+        state = self.app.settings.get('pack_on', {}).get(name)
+        res = self._guard(lambda: mr_manage.pack_off(self.entries, self.packs().get(name, []), state))
+        mr_manage.find_conflicts(self.entries)
+        self.fill()
+        if res is None:
+            return
+        self.app.settings.get('pack_on', {}).pop(name, None)
+        self.app.save_settings()
+        self.app.status_var.set(f'Pack « {name} » désactivé' + (f', {len(res)} de tes mods remis.' if res else '.'))
+
+    def import_pack(self, folder=False):
+        if folder:
+            d = filedialog.askdirectory(parent=self, title='Dossier du modpack')
+            paths = [d] if d else []
+        else:
+            paths = list(filedialog.askopenfilenames(parent=self, title='Modpack à importer',
+                                                     filetypes=[('Modpack', '*.zip *.7z *.rar *.pak *.utoc *.ucas'), ('Tous', '*.*')]))
+        if not paths:
+            return
+        guess = os.path.splitext(os.path.basename(paths[0].rstrip('/\\')))[0] if len(paths) == 1 else 'Modpack'
+        name = simpledialog.askstring(APP_NAME, 'Nom du modpack :', initialvalue=guess, parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if name in self.packs() and not messagebox.askyesno(APP_NAME, f'Le pack « {name} » existe déjà. Le remplacer ?', parent=self):
+            return
+        self.do_import(paths, pack=name)
+
     def rename_pack(self, name):
         new = simpledialog.askstring(APP_NAME, 'Nouveau nom du pack :', initialvalue=name, parent=self)
         if new and new.strip() and new.strip() != name:
             self.packs()[new.strip()] = self.packs().pop(name)
+            live = self.app.settings.get('pack_on', {})
+            if name in live:
+                live[new.strip()] = live.pop(name)
             self.app.save_settings()
 
     def delete_pack(self, name):
-        if messagebox.askyesno(APP_NAME, f'Supprimer le pack « {name} » ? (tes mods ne sont pas touchés)', parent=self):
+        if messagebox.askyesno(APP_NAME, f'Supprimer le pack « {name} » ? (les fichiers des mods ne sont pas touchés)', parent=self):
+            if name in self.app.settings.get('pack_on', {}):
+                self.pack_off(name)
             self.packs().pop(name, None)
             self.app.save_settings()
 
@@ -2458,7 +2523,7 @@ class ModsManager(tk.Frame):
         if d:
             self.do_import([d])
 
-    def do_import(self, paths):
+    def do_import(self, paths, pack=None):
         app = self.app
         app.status_var.set('Import des mods…')
         app.prog.configure(mode='indeterminate')
@@ -2480,6 +2545,12 @@ class ModsManager(tk.Frame):
                     return
                 installed, skipped, problems = r
                 msg = f'{len(installed)} mod(s) importé(s), désactivés : choisis-les avec « Porter ».'
+                if pack and (installed or skipped):
+                    self.packs()[pack] = sorted(set(installed + skipped))
+                    app.save_settings()
+                    msg = (f'Modpack « {pack} » importé : {len(installed) + len(skipped)} mod(s), désactivés pour l\'instant.\n\n'
+                           f'Pour le mettre : 📦 Packs › {pack} › Activer ce pack. Tes mods habituels qui touchent les mêmes '
+                           f'fichiers sont mis en pause, et reviennent quand tu le désactives.')
                 if skipped:
                     msg += f'\n{len(skipped)} déjà installé(s).'
                 if not installed and not skipped and not problems:
@@ -2615,6 +2686,12 @@ class ModsManager(tk.Frame):
         e = getattr(o, 'entry', None)
         m.add_command(label='✎  Renommer…', command=lambda: self.rename(e) if e else self.rename_outfit(o))
         m.add_command(label='🏷  Tags…', command=lambda: self.tags_dialog(o.key))
+        if o.wear is not None:
+            m.add_separator()
+            if mr_manage.worn(self.entries, o):
+                m.add_command(label='✕  Retirer cette tenue', command=lambda: self.take_off(o))
+            else:
+                m.add_command(label='＋  Activer en plus (garder les autres actives)', command=lambda: self.wear_also(o))
         m.add_separator()
         m.add_command(label='🖼  Ajouter des images…', command=lambda: self.pick_picture(o))
         m.add_command(label='📋  Coller l\'image copiée (capture)', command=lambda: self.paste_picture(o))
@@ -2652,7 +2729,37 @@ class ModsManager(tk.Frame):
         self._sig = self._folder_sig()        # our own renames: no need to read everything again
         return res
 
+    def wear_also(self, o):
+        others = [x for x in self.outs.get(o.hero, []) if x is not o and x.wear is not None and x.skin == o.skin
+                  and mr_manage.worn(self.entries, x)]
+        if others and not messagebox.askyesno(
+                APP_NAME, f'« {self.outfit_name(others[0])} » est déjà portée sur ce skin.\n\n'
+                'Les deux seront actives : le jeu n\'affiche qu\'un seul modèle 3D par skin (celui du mod dont le nom '
+                'vient en dernier) et les textures peuvent se mélanger. Pratique pour combiner des pièces, '
+                'mais ça peut aussi donner un rendu bizarre.\n\nActiver quand même ?', parent=self):
+            return
+        if mr_manage.is_outdated(self.entries, o.wear) and not messagebox.askyesno(
+                APP_NAME, 'Ce mod a été fait pour une version bien plus ancienne du jeu : il fait planter Marvel Rivals.'
+                '\n\nL\'activer quand même ?', icon='warning', parent=self):
+            return
+        on = self._guard(lambda: mr_manage.wear_also(self.entries, o))
+        if on is not None:
+            self.app.write(f'Mes mods : « {self.outfit_name(o)} » activée en plus ; activés : {", ".join(on) or "aucun"}')
+        mr_manage.find_conflicts(self.entries)
+        self.refresh_hero(o.hero)
+
+    def take_off(self, o):
+        off = self._guard(lambda: mr_manage.take_off(self.entries, o))
+        if off is not None:
+            self.app.write(f'Mes mods : « {self.outfit_name(o)} » retirée ; désactivés : {", ".join(off) or "aucun"}')
+        mr_manage.find_conflicts(self.entries)
+        self.refresh_hero(o.hero)
+
     def wear(self, o):
+        if o.wear is not None and mr_manage.is_outdated(self.entries, o.wear) and not messagebox.askyesno(
+                APP_NAME, 'Ce mod a été fait pour une version bien plus ancienne du jeu (Unreal Engine 4) : '
+                'ses modèles 3D font planter Marvel Rivals.\n\nLe porter quand même ?', icon='warning', parent=self):
+            return
         off = self._guard(lambda: mr_manage.wear(self.entries, o))
         if off is not None:
             self.app.write(f'Mes mods : tenue « {self.outfit_name(o)} » portée ; désactivés : {", ".join(off) or "aucun"}')
@@ -2770,6 +2877,11 @@ class ModsManager(tk.Frame):
 
     def _fill_now(self):
         self._fill_pending = False
+        for e in list((getattr(self, 'entries', None) or {}).values()):
+            try:
+                mr_manage.sync_state(e)          # what is shown must be what is on disk
+            except OSError:
+                pass
         if not self.winfo_exists():
             return
         self.after_idle(self._fit_bar)
@@ -2991,7 +3103,9 @@ class ModsManager(tk.Frame):
         pills = [(tg.upper(), *self.tag_colors(tg)) for tg in self.tags_of(e.base)]
         if re.search(r'_to_\d{7}_\d+_P$', e.base):
             pills.append(('CRÉÉ PAR SKINSHIFT', '#1a1200', GOLD))
-        if e.legacy:
+        if mr_manage.is_outdated(self.entries, e):
+            pills.append(('⚠ TROP VIEUX : FAIT PLANTER LE JEU', 'white', ACCENT))
+        elif e.legacy:
             pills.append(('ANCIEN FORMAT .PAK', MUTED, '#262a36'))
         if not e.enabled and e.complete:
             pills.append(('DÉSACTIVÉ', MUTED, '#262a36'))
@@ -3823,7 +3937,7 @@ def window_identity(win):
         import pythoncom
         from win32com.propsys import propsys, pscon
         store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
-        exe = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
+        exe = _launcher() or os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
         for key, val in ((pscon.PKEY_AppUserModel_ID, APP_ID),
                          (pscon.PKEY_AppUserModel_RelaunchIconResource, ico + ',0'),
                          (pscon.PKEY_AppUserModel_RelaunchCommand, f'"{exe}" "{os.path.abspath(__file__)}"'),
@@ -3848,12 +3962,75 @@ def _own_taskbar_identity():
         pass
 
 
+LAUNCHER_DIR = os.path.join(HERE, 'runtime')
+
+
+def _launcher():
+    """runtime\\SkinShift.exe: Python's pythonw.exe copied under SkinShift's name, with SkinShift's logo in place
+    of Python's. Docks that take a window's icon from the program running it (Seelen UI…) then show the logo.
+    A python3XX._pth file beside it points to the installed Python's libraries. Built once, from a normal start."""
+    exe = os.path.join(LAUNCHER_DIR, 'SkinShift.exe')
+    ico = os.path.join(HERE, 'assets', 'logo.ico')
+    stamp = f'{sys.version}|{os.path.getmtime(ico) if os.path.exists(ico) else 0}'
+    mark = os.path.join(LAUNCHER_DIR, 'built.txt')
+    if os.path.normcase(os.path.dirname(sys.executable)) == os.path.normcase(LAUNCHER_DIR):
+        return exe                                      # running from it already
+    try:
+        if os.path.exists(exe) and open(mark, encoding='utf-8').read() == stamp:
+            return exe
+    except OSError:
+        pass
+    base = os.path.dirname(sys.executable)
+    dll = f'python{sys.version_info[0]}{sys.version_info[1]}'
+    src = os.path.join(base, 'pythonw.exe')
+    if not os.path.exists(src) or not os.path.exists(os.path.join(base, dll + '.dll')) or not os.path.exists(ico):
+        return None
+    try:
+        import shutil
+        import struct
+        import win32api
+        os.makedirs(LAUNCHER_DIR, exist_ok=True)
+        for f in (dll + '.dll', 'python3.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'python.exe'):
+            if os.path.exists(os.path.join(base, f)):
+                shutil.copy2(os.path.join(base, f), os.path.join(LAUNCHER_DIR, f))
+        lib = os.path.join(base, 'Lib')
+        open(os.path.join(LAUNCHER_DIR, dll + '._pth'), 'w', encoding='utf-8').write('\n'.join(
+            [os.path.join(base, dll + '.zip'), os.path.join(base, 'DLLs'), lib, base,
+             os.path.join(lib, 'site-packages'), 'import site', '']))
+        tmp = exe + '.new'
+        shutil.copy2(src, tmp)
+        d = open(ico, 'rb').read()
+        n = struct.unpack_from('<H', d, 4)[0]
+        ents = [struct.unpack_from('<BBBBHHII', d, 6 + 16 * i) for i in range(n)]
+        h = win32api.LoadLibraryEx(tmp, 0, 2)          # as a data file
+        try:
+            old = [(t_, r, l) for t_ in (14, 3) for r in win32api.EnumResourceNames(h, t_)
+                   for l in win32api.EnumResourceLanguages(h, t_, r)]
+        finally:
+            win32api.FreeLibrary(h)
+        lang = next((l for t_, r, l in old if t_ == 14), 0)
+        u = win32api.BeginUpdateResource(tmp, False)
+        for t_, r, l in old:                           # drop Python's icons
+            win32api.UpdateResource(u, t_, r, None, l)
+        grp = struct.pack('<HHH', 0, 1, n)
+        for k, (w, hh, c, res, planes, bits, size, off) in enumerate(ents, 1):
+            win32api.UpdateResource(u, 3, k, d[off:off + size], lang)
+            grp += struct.pack('<BBBBHHIH', w, hh, c, res, planes, bits, size, k)
+        win32api.UpdateResource(u, 14, 1, grp, lang)
+        win32api.EndUpdateResource(u, False)
+        os.replace(tmp, exe)
+        open(mark, 'w', encoding='utf-8').write(stamp)
+        return exe
+    except Exception:
+        return exe if os.path.exists(exe) else None
+
+
 def _shortcuts():
     import pythoncom
     from win32com.propsys import propsys, pscon
     from win32com.shell import shell
     exe = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
-    exe = exe if os.path.exists(exe) else sys.executable
+    exe = _launcher() or (exe if os.path.exists(exe) else sys.executable)
     script = os.path.abspath(__file__)
     ico = os.path.join(HERE, 'assets', 'logo.ico')
     start = os.path.join(os.environ.get('APPDATA', ''), r'Microsoft\Windows\Start Menu\Programs', 'SkinShift.lnk')
@@ -3864,10 +4041,13 @@ def _shortcuts():
         if os.path.exists(path):
             pf.Load(path, 2)                          # STGM_READWRITE
             store = link.QueryInterface(propsys.IID_IPropertyStore)
-            if str(store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue() or '') == APP_ID:
-                continue
-            if script.lower() not in (link.GetArguments() or '').lower():
+            ours = str(store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue() or '') == APP_ID
+            if not ours and script.lower() not in (link.GetArguments() or '').lower():
                 continue                                  # someone else's shortcut: leave it alone
+            if ours and os.path.normcase(link.GetPath(0)[0]) == os.path.normcase(exe):
+                continue                                  # already up to date
+            link.SetPath(exe)                             # now runs the launcher with SkinShift's logo
+            link.SetArguments(f'"{script}"')
         elif not create:
             continue
         else:

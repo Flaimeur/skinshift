@@ -4,3 +4,4 @@ settings.json
 heroes.json
 *.log
 mods_cache.json
+runtime/

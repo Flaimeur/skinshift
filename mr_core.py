@@ -338,6 +338,52 @@ class Asset:
         self.__init__(bytes(self.d))
         return self.name_count - 1
 
+    def _resize(self, pos: int, old_len: int, new: bytes):
+        """Replace old_len bytes at pos (inside the header) by new; shift every offset stored after it."""
+        delta = len(new) - old_len
+        exps = self.exports()
+        name_off_pos = self.name_count_pos + 4
+        self.d[pos:pos + old_len] = new
+        if not delta:
+            self.__init__(bytes(self.d))
+            return
+        for lst, fmt in ((self.off32, '<i'), (self.off64, '<q')):
+            for q in lst:
+                q2 = q + (delta if q > pos else 0)
+                v = struct.unpack_from(fmt, self.d, q2)[0]
+                if v > pos:
+                    struct.pack_into(fmt, self.d, q2, v + delta)
+        for q in (self.total_header_pos, name_off_pos):
+            q2 = q + (delta if q > pos else 0)
+            v = struct.unpack_from('<i', self.d, q2)[0]
+            if q == self.total_header_pos or v > pos:
+                struct.pack_into('<i', self.d, q2, v + delta)
+        exp_off = self.exp_off + (delta if self.exp_off > pos else 0)
+        for i, e in enumerate(exps):  # export data lives in the .uexp, after the header: always moves
+            struct.pack_into('<q', self.d, exp_off + EXPORT_SIZE * i + 36, e['off'] + delta)
+        self.__init__(bytes(self.d))
+
+    def rename_package(self, new_pkg: str):
+        """Give the package (and its main object) a new path: /Game/A/X -> /Game/B/Y, X -> Y."""
+        old_pkg, old_obj, new_obj = self.pkg, self.pkg.rsplit('/', 1)[1], new_pkg.rsplit('/', 1)[1]
+        for old, new in ((old_pkg, new_pkg), (old_obj, new_obj)):
+            if old not in self.names:
+                raise RetargetError(f'nom « {old} » absent du paquet')
+            i = self.names.index(old)
+            if not self.name_pos[i]:
+                raise RetargetError(f'nom « {old} » en UTF-16 : non géré')
+            off, ln = self.name_pos[i]
+            raw = new.encode('latin1') + b'\0'
+            self._resize(off - 4, 4 + ln + 1, struct.pack('<i', len(raw)) + raw)
+        # summary PackageName (FString)
+        r = _R(self.d, self.pkg_off - 4); n = r.i32()
+        raw = new_pkg.encode('latin1') + b'\0'
+        self._resize(self.pkg_off - 4, 4 + n, struct.pack('<i', len(raw)) + raw)
+        if self.pkg != new_pkg or new_obj not in self.names or not any(e['name'] == new_obj and e['outer'] == 0 for e in self.exports()):
+            raise RetargetError(f'renommage incomplet {old_pkg} -> {new_pkg} (paquet lu : {self.pkg}, '
+                                f'objets : {[e["name"] for e in self.exports() if e["outer"] == 0]})')
+        return bytes(self.d)
+
     def _names(self):
         r = _R(self.d, self.name_off)
         self.names, self.name_pos = [], []
@@ -464,6 +510,98 @@ def retarget_asset(data: bytes, src: Mesh, dst: Mesh) -> tuple[bytes, list[str]]
 PATCH_SKIN_BP = False
 
 
+FAKE_FORCED_MATERIALS = True
+
+
+def skin_bp_forced(uasset: bytes, uexp: bytes, hero: str, skin: str) -> list[str]:
+    """Package paths of the materials a skin blueprint forces on the skin's mesh (soft object paths)."""
+    a = Asset(uasset)
+    prefix = f'/Game/Marvel/Characters/{hero}/{skin}/Materials/'
+    short = {n: i for i, n in enumerate(a.names) if '/' not in n}
+    mats = {i: short[n.rsplit('/', 1)[1]] for i, n in enumerate(a.names)
+            if n.startswith(prefix) and n.rsplit('/', 1)[1] in short}
+    out, j, d = [], 0, uexp
+    while j + 20 <= len(d):
+        pi, pn, ai, an, sub = struct.unpack_from('<iiiii', d, j)
+        if pi in mats and pn == 0 and ai == mats[pi] and an == 0 and sub == 0:
+            out.append(a.names[pi]); j += 20
+        else:
+            j += 1
+    return list(dict.fromkeys(out))
+
+
+def _fake_forced_materials(retoc, work, inp, outl, legt, pairs, mod, log) -> list[str]:
+    import mr_explore
+    hero, target = pairs[0][1].hero, pairs[0][1].skin
+    bps = {k: f'Marvel/Content/Marvel/Characters/{hero}/{target}/{target}_{k}' for k in ('ShowBP', 'ChildBP')}
+    bps = {k: b for k, b in bps.items() if b + '.uasset' not in mod.other_paths}
+    if not bps:
+        return []
+    legb = os.path.join(work, 'legacy_bp_forced')
+    try:
+        retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION,
+                  *sum((['--filter', b + '.'] for b in bps.values()), []), inp, legb)
+    except RetargetError:
+        return []
+    want = {}                                     # forced package -> material package to put there
+    for kind, b in bps.items():
+        f = os.path.join(legb, b)
+        if not os.path.exists(f + '.uasset'):
+            continue
+        forced = skin_bp_forced(open(f + '.uasset', 'rb').read(), open(f + '.uexp', 'rb').read(), hero, target)
+        if not forced:
+            continue
+        for s, tm in pairs:                       # ShowBP: lobby / profile mesh; ChildBP: the match mesh
+            if tm.name.endswith('_Lobby') != (kind == 'ShowBP'):
+                continue
+            vp, np_ = os.path.join(legt, tm.path[:-7]), os.path.join(outl, tm.path[:-7])
+            vs = mr_explore.mesh_slots(Asset(open(vp + '.uasset', 'rb').read()), open(vp + '.uexp', 'rb').read())
+            ns = mr_explore.mesh_slots(Asset(open(np_ + '.uasset', 'rb').read()), open(np_ + '.uexp', 'rb').read())
+            # an unnamed first entry that is no material (a physics asset…) is a misread, not a slot
+            clean = lambda sl: (sl[1:] if sl and (not sl[0][1] or sl[0][1] == 'None')
+                                and '/Materials/' not in (sl[0][0] or '') else sl)
+            vs, ns = clean(vs), clean(ns)
+            if os.environ.get('MR_DEBUG_SLOTS'):
+                log(f'  DEBUG {tm.name} vs={vs[:3]} ns={ns[:3]}')
+            used = {p for p, _ in ns}
+            for fp in forced:
+                idx = [i for i, (p, _) in enumerate(vs) if p == fp]
+                if len(idx) != 1 or idx[0] >= len(ns) or not ns[idx[0]][0] or fp in used:
+                    continue
+                src = ns[idx[0]][0]
+                if '/Materials/' not in src or ns[idx[0]][1] in (None, '', 'None'):
+                    continue      # empty slot or not a material: leave the forced one alone
+                if src != fp and want.get(fp, src) == src:
+                    want[fp] = src
+    if not want:
+        return []
+    rel = lambda pkg: 'Marvel/Content' + pkg[len('/Game'):]
+    legs = os.path.join(work, 'legacy_forced_src')
+    need = [s for s in set(want.values()) if not os.path.exists(os.path.join(outl, rel(s)) + '.uasset')]
+    if need:
+        retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION,
+                  *sum((['--filter', rel(s) + '.'] for s in need), []), inp, legs)
+    done = []
+    for fp, src in want.items():
+        sp = os.path.join(outl, rel(src))
+        if not os.path.exists(sp + '.uasset'):
+            sp = os.path.join(legs, rel(src))
+        if not os.path.exists(sp + '.uasset'):
+            continue
+        try:
+            new = Asset(open(sp + '.uasset', 'rb').read()).rename_package(fp)
+        except RetargetError as ex:
+            log(f'  {fp.rsplit("/", 1)[1]} : non remplacé ({ex}) [source {src} lue dans {sp}]')
+            continue
+        dp = os.path.join(outl, rel(fp)); os.makedirs(os.path.dirname(dp), exist_ok=True)
+        open(dp + '.uasset', 'wb').write(new)
+        for ext in ('.uexp', '.ubulk'):
+            if os.path.exists(sp + ext):
+                shutil.copy2(sp + ext, dp + ext)
+        done.append(fp)
+    return done
+
+
 def patch_skin_bp(uasset: bytes, uexp: bytes, hero: str, skin: str) -> tuple[bytes, list[str]]:
     """Clear the per-slot material overrides a skin blueprint (ShowBP / ChildBP) forces on the skin's own mesh.
 
@@ -513,6 +651,26 @@ def _same_refs(mod: ModInfo, ia, ib, strip) -> bool:
     missing = names_a - names_b                       # unresolved ones are read back merged into one placeholder
     return (all(e['name'] in unk or e['name'] in names_a for e in ib)
             and (not missing or '/Engine/UnknownPackage' in names_b))
+
+
+def _legacy_extract_rest(mod: ModInfo, skip: set, dest: str) -> int:
+    """Write every cooked file of a classic .pak mod except the given package stems; returns the packages written."""
+    import mr_pak
+    pk = mr_pak.Pak(mod.legacy_pak, mod.oodle)
+    n = 0
+    try:
+        for src in pk.entries:
+            p = src.replace('\\', '/').lstrip('/').replace('../../../', '')
+            stem, ext = os.path.splitext(p)
+            if ext not in ('.uasset', '.uexp', '.ubulk', '.uptnl', '.umap') or stem in skip:
+                continue
+            f = os.path.join(dest, p)
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            open(f, 'wb').write(pk.read(src))
+            n += ext in ('.uasset', '.umap')
+    finally:
+        pk.close()
+    return n
 
 
 def _legacy_extract(mod: ModInfo, meshes: list, dest: str, log) -> set:
@@ -707,6 +865,25 @@ def run(retoc: Retoc, paks: str, mod: ModInfo, pairs: list[tuple[Mesh, Mesh]], i
                     shutil.copy2(src + '.ubulk', dp + '.ubulk')
                 bp_done.append(b)
                 log(f'  {os.path.basename(b)} : {len(cleared)} matériau(x) imposé(s) retiré(s) ({", ".join(sorted(set(cleared)))})')
+
+        # 3d. materials the skin blueprints force on the target skin's slots (lobby / hero profile): they were meant
+        # for the vanilla mesh's slots and land on the wrong pieces of the moved one. The copy gets a stand-in for
+        # each forced material, under its name, holding the material the moved mesh has at that slot.
+        if FAKE_FORCED_MATERIALS:
+            try:
+                fakes = _fake_forced_materials(retoc, work, inp, outl, legt, pairs, mod, log)
+            except Exception as ex:       # never fail a move for this: the copy just keeps the old behaviour
+                fakes = []
+                log(f'  matériaux imposés : non corrigés ({ex})')
+            if fakes:
+                log(f'  {len(fakes)} matériau(x) imposé(s) par le skin remplacé(s) : ' + ', '.join(f.rsplit('/', 1)[1] for f in fakes))
+
+        # 3c. classic .pak mod: its other files (materials, textures…) go into the copy too. A package in the
+        # IoStore copy cannot load one that only lives in a classic .pak: the game would show its default grey.
+        if mod.legacy_pak:
+            n = _legacy_extract_rest(mod, {s.path[:-7] for s, _ in pairs}, outl)
+            if n:
+                log(f'  {n} fichier(s) du mod (matériaux, textures…) ajouté(s) à la copie')
 
         # 4. pack
         log('4/6  Recompression (IoStore)…')

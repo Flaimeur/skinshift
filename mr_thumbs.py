@@ -113,8 +113,9 @@ def render_in_subprocess(retoc_exe: str, paks: str, oodle: str, files: dict, bas
     import subprocess
     import sys
     exe = sys.executable
-    if exe.lower().endswith('pythonw.exe'):
-        exe = exe[:-5] + '.exe'
+    console = os.path.join(os.path.dirname(exe), 'python.exe')     # pythonw.exe or SkinShift.exe: use python.exe
+    if os.path.exists(console):
+        exe = console
     job = json.dumps({'retoc': retoc_exe, 'paks': paks, 'oodle': oodle, 'files': files, 'base': base})
     try:
         r = subprocess.run([exe, os.path.abspath(__file__)], input=job, capture_output=True, text=True,
