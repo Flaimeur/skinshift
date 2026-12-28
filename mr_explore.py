@@ -291,8 +291,8 @@ def bulk_bytes(f: str, a: core.Asset, uexp: bytes, res: dict) -> bytes | None:
         with open(b, 'rb') as fh:
             fh.seek(res['off'])
             return fh.read(res['size'])
-    # inline / end of file: offset counts from the start of the .uasset
-    o = res['off'] - len(a.d) if res['off'] >= len(a.d) else res['off']
+    # inline payloads: offset inside the .uexp; end-of-file payloads: offset from the start of the .uasset
+    o = res['off'] - len(a.d) if (res['legacy'] & BULK_AT_END and res['off'] >= len(a.d)) else res['off']
     if 0 <= o and o + res['size'] <= len(uexp):
         return uexp[o:o + res['size']]
     return None

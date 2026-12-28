@@ -1,0 +1,476 @@
+"""Installed mods overview for SkinShift: what each mod changes, which ones clash, switching them on and off.
+
+A mod is switched off the same way repak-x does it: its .pak is renamed .bak_repak (the game then skips it),
+so both tools see the same state. Nothing is ever deleted.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import re
+import subprocess
+from dataclasses import dataclass, field
+
+import mr_core as core
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CACHE_FILE = os.path.join(HERE, 'mods_cache.json')
+OFF_EXTS = ('.bak_repak', '.disabled')
+GAME_EXE = 'Marvel-Win64-Shipping.exe'
+_SKIN_RE = re.compile(r'/Characters/(\d{4})/(\d{7})/')
+
+
+class ModLocked(Exception):
+    """A mod file is in use (the game is running)."""
+
+
+@dataclass
+class Entry:
+    base: str
+    files: dict                      # '.pak' / '.bak_repak' / '.utoc' / '.ucas' -> path
+    enabled: bool
+    complete: bool
+    legacy: bool = False             # classic .pak mod (no .utoc)
+    paths: list = field(default_factory=list)
+    mesh_skins: set = field(default_factory=set)   # {(hero, skin)} whose 3D models it replaces
+    skins: set = field(default_factory=set)        # {(hero, skin)} it touches in any way
+    kind: str = 'autre'              # skin / retouche / son / interface / autre
+    error: str = ''
+    conflicts: list = field(default_factory=list)  # [(other_base, severity 'model'|'files', count)]
+
+    @property
+    def hero(self) -> str:
+        hs = sorted({h for h, _ in (self.mesh_skins or self.skins)})
+        return hs[0] if len(hs) == 1 else ''
+
+    @property
+    def size(self) -> int:
+        return sum(os.path.getsize(p) for p in self.files.values() if os.path.exists(p))
+
+
+def game_running() -> bool:
+    try:
+        out = subprocess.run(['tasklist', '/FI', f'IMAGENAME eq {GAME_EXE}', '/NH'], capture_output=True, text=True,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=10).stdout
+        return GAME_EXE.lower() in out.lower()
+    except Exception:
+        return False
+
+
+def _norm(p: str) -> str:
+    p = p.replace('\\', '/').replace('../../../', '')
+    return re.sub(r'\.(uasset|uexp|ubulk|uptnl)$', '', p)
+
+
+def find(mods_dir: str) -> dict[str, Entry]:
+    """Every mod in ~mods, on or off, complete or not (contents not read yet)."""
+    groups: dict[str, dict] = {}
+    if not os.path.isdir(mods_dir):
+        return {}
+    for f in os.listdir(mods_dir):
+        b, e = os.path.splitext(f)
+        e = e.lower()
+        if e in ('.pak', '.utoc', '.ucas') + OFF_EXTS:
+            groups.setdefault(b, {})[e] = os.path.join(mods_dir, f)
+    out = {}
+    for b, fs in groups.items():
+        on = '.pak' in fs
+        has_pak = on or any(x in fs for x in OFF_EXTS)
+        pak = fs.get('.pak') or next((fs[x] for x in OFF_EXTS if x in fs), None)
+        if '.utoc' in fs:
+            complete = has_pak and '.ucas' in fs
+            legacy = False
+        else:
+            legacy = bool(pak) and os.path.getsize(pak) > 4096
+            complete = legacy
+        out[b] = Entry(base=b, files=fs, enabled=on, complete=complete, legacy=legacy)
+    return out
+
+
+class Scanner:
+    """Reads what each mod contains, with a cache keyed on file size and date (renaming the .pak keeps it valid)."""
+
+    def __init__(self, retoc, oodle_dll: str):
+        self.retoc, self.oodle = retoc, oodle_dll
+        try:
+            self.cache = json.load(open(CACHE_FILE, encoding='utf-8'))
+        except Exception:
+            self.cache = {}
+
+    def save(self):
+        try:
+            json.dump(self.cache, open(CACHE_FILE, 'w', encoding='utf-8'))
+        except OSError:
+            pass
+
+    def _paths(self, e: Entry) -> list[str]:
+        src = e.files.get('.utoc') if not e.legacy else (e.files.get('.pak') or next(e.files[x] for x in OFF_EXTS if x in e.files))
+        st = os.stat(src)
+        key = f'{os.path.basename(src) if not e.legacy else e.base}|{st.st_size}|{int(st.st_mtime)}'
+        if key in self.cache:
+            return self.cache[key]
+        if e.legacy:
+            import mr_pak
+            pk = mr_pak.Pak(src, self.oodle)
+            try:
+                paths = sorted({_norm(p) for p in pk.entries})
+            finally:
+                pk.close()
+        else:
+            paths = sorted({_norm(p) for p in self.retoc.list_paths(src)})
+        self.cache[key] = paths
+        return paths
+
+    def read(self, e: Entry):
+        if not e.complete:
+            return
+        try:
+            e.paths = self._paths(e)
+        except Exception as ex:      # unreadable: still listed, just without details
+            e.error = str(ex).strip().splitlines()[-1][:160] if str(ex).strip() else type(ex).__name__
+            return
+        for p in e.paths:
+            m = core.Mesh.parse(p + '.uasset') if not p.endswith('.uasset') else core.Mesh.parse(p)
+            if m:
+                e.mesh_skins.add((m.hero, m.skin))
+            s = _SKIN_RE.search('/' + p)
+            if s:
+                e.skins.add((s.group(1), s.group(2)))
+        low = ' '.join(e.paths).lower()
+        if e.mesh_skins:
+            e.kind = 'skin'
+        elif e.skins:
+            e.kind = 'retouche'
+        elif 'wwise' in low or '.bnk' in low or '.wem' in low:
+            e.kind = 'son'
+        elif '/ui/' in low:
+            e.kind = 'interface'
+        else:
+            e.kind = 'autre'
+
+
+def find_conflicts(entries: dict[str, Entry]):
+    """Two active mods shipping the same file: the game shows only one of them."""
+    for e in entries.values():
+        e.conflicts = []
+    owners: dict[str, list[str]] = {}
+    for e in entries.values():
+        if e.enabled and e.complete:
+            for p in e.paths:
+                owners.setdefault(p, []).append(e.base)
+    shared: dict[tuple, list[str]] = {}
+    for p, bs in owners.items():
+        if len(bs) > 1:
+            for a in bs:
+                for b in bs:
+                    if a != b:
+                        shared.setdefault((a, b), []).append(p)
+    for (a, b), ps in shared.items():
+        model = any(core.Mesh.parse(p + '.uasset') for p in ps)
+        entries[a].conflicts.append((b, 'model' if model else 'files', len(ps)))
+    for e in entries.values():
+        e.conflicts.sort(key=lambda c: (c[1] != 'model', c[0].lower()))
+
+
+def set_enabled(e: Entry, on: bool):
+    """Switch a mod on (.bak_repak -> .pak) or off (.pak -> .bak_repak)."""
+    if e.enabled == on:
+        return
+    if on:
+        src = next((e.files[x] for x in OFF_EXTS if x in e.files), None)
+        if not src:
+            raise core.RetargetError('Fichier .pak introuvable pour ce mod.')
+        dst = os.path.splitext(src)[0] + '.pak'
+    else:
+        src = e.files['.pak']
+        dst = os.path.splitext(src)[0] + '.bak_repak'
+    if os.path.exists(dst):
+        raise core.RetargetError(f'{os.path.basename(dst)} existe déjà dans ~mods : renomme ou retire-le d\'abord.')
+    try:
+        os.replace(src, dst)
+    except PermissionError as ex:
+        raise ModLocked(str(ex)) from ex
+    for x in ('.pak',) + OFF_EXTS:
+        e.files.pop(x, None)
+    e.files[os.path.splitext(dst)[1].lower()] = dst
+    e.enabled = on
+
+
+def rivals(entries: dict[str, Entry], e: Entry) -> list[Entry]:
+    """Other mods (on or off) that replace one of the same 3D models: only one of them can be used at a time."""
+    mesh = {p for p in e.paths if core.Mesh.parse(p + '.uasset')}
+    if not mesh:
+        return []
+    return [o for o in entries.values() if o is not e and o.complete and mesh & set(o.paths)]
+
+
+_GENERIC = {'a', 'as', 'p', 'z', 'jubilee', 'mod', 'addon', 'add', 'on', 'the'}
+
+
+def _tokens(base: str) -> set[str]:
+    return {w for w in re.split(r'[^a-z0-9]+', base.lower()) if w and not w.isdigit() and w not in _GENERIC}
+
+
+def main_of(entries: dict[str, Entry], e: Entry) -> Entry | None:
+    """For a mod SkinShift moved to another skin (X_to_<skin>_..._P), the original X it relies on."""
+    m = re.match(r'(.+)_to_\d{7}(_\d+_P)$', e.base)
+    return entries.get(m.group(1) + m.group(2)) if m else None
+
+
+def addon_mains(entries: dict[str, Entry], a: Entry) -> list[Entry]:
+    """The main mod(s) an add-on without its own 3D model belongs to (by name, among mods of the same skin)."""
+    if a.mesh_skins or not a.skins or len({h for h, _ in a.skins}) > 1:   # multi-hero mods stand alone
+        return []
+    best, out = 0, []
+    for m in entries.values():
+        if m is a or not m.mesh_skins or main_of(entries, m) or not (m.mesh_skins & a.skins):
+            continue
+        prefix = len(os.path.commonprefix([a.base.lower(), m.base.lower()]))
+        score = 100 * len(_tokens(a.base) & _tokens(m.base)) + prefix
+        if score > best:
+            best, out = score, [m]
+        elif score == best:
+            out.append(m)
+    return out if best >= 12 else []
+
+
+def use_only(entries: dict[str, Entry], e: Entry) -> list[str]:
+    """Switch e on (with the original it relies on) and every rival outfit off, with its original and add-ons.
+    Returns the names switched off."""
+    dep = main_of(entries, e)
+    keep = {e.base} | ({dep.base} if dep else set())
+    gone = {o.base: o for x in (e, dep) if x for o in rivals(entries, x) if o.base not in keep}
+    for o in list(gone.values()):                      # a rival moved outfit also takes its original with it
+        d = main_of(entries, o)
+        if d and d.base not in keep:
+            gone[d.base] = d
+    for a in entries.values():                         # add-ons of the mains being switched off
+        if a.enabled and a.base not in keep and not a.mesh_skins:
+            ms = {m.base for m in addon_mains(entries, a)}
+            if ms and ms & set(gone) and not ms & keep:
+                gone[a.base] = a
+    off = []
+    for o in gone.values():
+        if o.enabled:
+            set_enabled(o, False)
+            off.append(o.base)
+    if dep:
+        set_enabled(dep, True)
+    set_enabled(e, True)
+    return off
+
+
+# ----------------------------------------------------------------------------------------- outfits view
+OPTION_WORDS = [  # (word in the file name, plain explanation)
+    ('jiggle', 'Physique : le corps bouge de façon plus souple'),
+    ('sweat', 'Effet sueur : peau brillante'),
+    ('heavybush', 'Variante de la texture du corps (HeavyBush)'),
+    ('smallareola', 'Variante de la texture du corps (SmallAreola)'),
+    ('blacklip', 'Lèvres noires'),
+    ('lightbrown', 'Couleurs châtain clair'),
+    ('shiny', 'Couleurs « shiny » (variante de couleur)'),
+    ('skinfix', 'Correctif de la peau'),
+    ('barefoot', 'Pieds nus'),
+    ('physics', 'Physique'),
+    ('hair', 'Cheveux'), ('eyes', 'Yeux'), ('makeup', 'Maquillage'), ('nails', 'Ongles'), ('outfit', 'Couleurs de la tenue'),
+]
+
+
+def explain(base: str) -> str:
+    low = base.lower().replace(' ', '')
+    for w, t in OPTION_WORDS:
+        if w in low:
+            return t
+    return ''
+
+
+@dataclass
+class Outfit:
+    key: str                       # base of the mod that is worn ('' + skin for the game's own look)
+    hero: str
+    skin: str                      # skin it shows on
+    wear: Entry | None             # None: the skin as the game made it (plus colour tweaks)
+    main: Entry | None = None      # original mod the moved version relies on
+    options: list = field(default_factory=list)   # add-ons of this outfit
+    colors: list = field(default_factory=list)    # texture-only mods that may recolour it (untested)
+    recolor: bool = False          # wear is a texture-only mod made for this very skin (custom colours)
+    locked: bool = False           # made for a skin the player does not own: it never shows in game as is
+
+    @property
+    def files(self) -> list[Entry]:
+        return [x for x in (self.wear, self.main) if x]
+
+    @property
+    def picture_base(self) -> str | None:
+        src = self.main or self.wear
+        return src.base if src else None
+
+
+def wear_skin(e: Entry) -> str:
+    return sorted(e.mesh_skins)[0][1] if len(e.mesh_skins) == 1 else ''
+
+
+def base_skin(hero: str) -> str:
+    return hero + '001'
+
+
+def owns(owned: dict | None, hero: str, skin: str) -> bool:
+    if owned is None or hero not in owned:      # not told yet: don't guess
+        return True
+    return skin == base_skin(hero) or skin in owned[hero]
+
+
+def outfits(entries: dict[str, Entry], owned: dict | None = None):
+    """(outfits by hero, extras by hero, unusable): the mods arranged the way a player thinks about them.
+    owned: hero -> skins the player has (the base skin always counts); None = don't check."""
+    es = [e for e in entries.values() if e.complete]
+    moved = {main_of(entries, e).base for e in es if main_of(entries, e)}
+    outs: dict[str, list[Outfit]] = {}
+    family = set()
+    for e in es:
+        if not e.mesh_skins or e.base in moved or len(e.mesh_skins) != 1:
+            continue
+        hero, skin = sorted(e.mesh_skins)[0]
+        o = Outfit(key=e.base, hero=hero, skin=skin, wear=e, main=main_of(entries, e))
+        o.locked = not owns(owned, hero, skin)
+        mains = {x.base for x in o.files}
+        family |= mains
+        outs.setdefault(hero, []).append(o)
+    used = set(family)
+    all_outs = [o for lst in outs.values() for o in lst]
+    for a in es:
+        if a.mesh_skins:
+            continue
+        ms = {m.base for m in addon_mains(entries, a)}
+        for o in all_outs:
+            if ms & {x.base for x in o.files}:
+                o.options.append(a)
+                used.add(a.base)
+    # skins that receive an outfit: the game's own look stays wearable, with its colour tweaks
+    extras: dict[str, list[Entry]] = {}
+    unusable = []
+    for hero, lst in list(outs.items()):
+        for skin in sorted({o.skin for o in lst}):
+            lst.insert(0, Outfit(key='vanilla:' + skin, hero=hero, skin=skin, wear=None))
+    for a in es:
+        if a.base in used or a.mesh_skins:
+            continue
+        heroes = {h for h, _ in a.skins}
+        if len(heroes) != 1:
+            continue                      # sounds, UI, multi-hero: listed in "all files"
+        hero = next(iter(heroes))
+        if any('/Slots/' in p or '/UI/' in p for p in a.paths):
+            extras.setdefault(hero, []).append(a)          # accessories (plush, pendant…), icons
+            continue
+        skin = main_skin(a)
+        placed = False
+        for o in outs.get(hero, []):
+            src = o.main or o.wear            # the skin whose textures this outfit really uses
+            if (o.wear is None and o.skin == skin) or (src is not None and skin in {s for _, s in src.mesh_skins}):
+                o.colors.append(a); placed = True
+        if not placed:
+            unusable.append(a)
+    # a recolour made for a skin that receives outfits is an outfit of its own (e.g. a custom skin): own card
+    for hero, lst in outs.items():
+        for v in [o for o in lst if o.wear is None]:
+            for a in list(v.colors):
+                if main_skin(a) == v.skin:
+                    lst.insert(lst.index(v) + 1, Outfit(key=a.base, hero=hero, skin=v.skin, wear=a, recolor=True))
+                    for o in lst:
+                        if a in o.colors:
+                            o.colors.remove(a)
+    return outs, extras, unusable
+
+
+def main_skin(e: Entry) -> str:
+    """The skin most of a mod's files belong to."""
+    from collections import Counter
+    c = Counter(m.group(2) for p in e.paths for m in [_SKIN_RE.search('/' + p)] if m)
+    return c.most_common(1)[0][0] if c else ''
+
+
+def _mesh_outfit_on(entries, skin) -> bool:
+    return any(e.enabled and e.complete and e.mesh_skins and wear_skin(e) == skin for e in entries.values())
+
+
+def _recolors_on(entries, skin) -> list[Entry]:
+    return [e for e in entries.values() if e.enabled and e.complete and not e.mesh_skins
+            and not any('/Slots/' in p or '/UI/' in p for p in e.paths) and main_skin(e) == skin]
+
+
+def worn(entries: dict[str, Entry], o: Outfit) -> bool:
+    if o.wear is None:
+        return not _mesh_outfit_on(entries, o.skin) and not _recolors_on(entries, o.skin)
+    if o.recolor:
+        return o.wear.enabled and not _mesh_outfit_on(entries, o.skin)
+    return o.wear.enabled and (o.main is None or o.main.enabled)
+
+
+def wear(entries: dict[str, Entry], o: Outfit) -> list[str]:
+    if o.wear is not None and not o.recolor:
+        return use_only(entries, o.wear)
+    off = []                                   # the game's own look: switch off every outfit on this skin
+    for e in list(entries.values()):
+        if e.enabled and e.complete and e.mesh_skins and wear_skin(e) == o.skin:
+            for x in [e] + [a for a in entries.values() if a.enabled and not a.mesh_skins
+                            and {m.base for m in addon_mains(entries, a)} & {e.base}]:
+                if x.enabled:
+                    set_enabled(x, False)
+                    off.append(x.base)
+            d = main_of(entries, e)
+            if d and d.enabled:
+                set_enabled(d, False)
+                off.append(d.base)
+    for r in _recolors_on(entries, o.skin):           # other custom colours of this skin
+        if r is not o.wear:
+            set_enabled(r, False)
+            off.append(r.base)
+    if o.recolor:
+        set_enabled(o.wear, True)
+    return off
+
+
+def option_clashes(entries: dict[str, Entry], a: Entry, pool: list[Entry]) -> list[Entry]:
+    """Other options of the same outfit that replace one of the same files."""
+    ps = set(a.paths)
+    return [b for b in pool if b is not a and ps & set(b.paths)]
+
+
+# ----------------------------------------------------------------------------------------- moving to an owned skin
+def mod_info(retoc, e: Entry) -> core.ModInfo:
+    """The retarget engine's view of a mod, whether it is switched on or off."""
+    files = {'utoc': e.files['.utoc'], 'ucas': e.files['.ucas'],
+             'pak': e.files.get('.pak') or e.files.get('.bak_repak') or e.files.get('.disabled')}
+    paths = retoc.list_paths(files['utoc'])
+    meshes = [m for m in (core.Mesh.parse(p) for p in paths) if m]
+    skins = {(m.hero, m.skin) for m in meshes}
+    if len(skins) != 1:
+        raise core.RetargetError('ce mod ne remplace pas un seul skin')
+    hero, skin = next(iter(skins))
+    return core.ModInfo(utoc=files['utoc'], base=e.base, files=files, meshes=meshes,
+                        other_paths=[p for p in paths if not core.Mesh.parse(p)], hero=hero, skin=skin)
+
+
+def move_to_owned(retoc, paks: str, game, e: Entry, targets: list[str], log=print) -> str:
+    """Make a copy of mod e on the first owned skin it maps onto completely; install it switched OFF.
+    Returns the new mod's base name."""
+    mod = mod_info(retoc, e)
+    best = None
+    for t in targets:
+        pairs, problems = core.plan_mapping(mod, game, t)
+        if pairs and not problems:
+            best = (t, pairs)
+            break
+        if pairs and best is None:
+            best = (t, pairs)
+    if best is None:
+        raise core.RetargetError('aucun de tes skins n\'a les mêmes pièces que ce mod')
+    target, pairs = best
+    r = core.run(retoc, paks, mod, pairs, install=False, log=log)
+    mods = os.path.join(paks, '~mods')
+    name = core.output_name(mod, target)
+    for f in r.files:
+        ext = os.path.splitext(f)[1]
+        shutil.copy2(f, os.path.join(mods, name + ('.bak_repak' if ext == '.pak' else ext)))
+    return name

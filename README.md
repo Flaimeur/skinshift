@@ -21,6 +21,19 @@ of the same hero, for example the default skin, and creates a new small mod for 
   - textures and UI images, which you can view full size and export as PNG;
   - Wwise voice and sound banks, which you can play and export as WAV;
   - materials and data files (references, names, `.locres`, `.json`…).
+- **My outfits** (👗 Mes tenues, the home tab): your mods as outfits you can wear, grouped by hero.
+  - One card per outfit, with a picture: a 3D render of the mod (made in the background, in a separate low-priority
+    process, never while the game runs), the screenshots shipped with the mod, or your own pictures (several per
+    outfit, with ‹ › arrows; paste a screenshot from the clipboard).
+  - **Wear** switches the outfit on with what it needs (the original mod a moved version relies on) and switches off
+    the other outfits of the same skin. Add-ons (physics, sweat, colour variants…) are checkboxes explained in plain
+    words; add-ons that replace the same files are mutually exclusive.
+  - Favourites, custom names, accessories (items that work with any outfit) and mods you cannot use are shown apart.
+  - **Your skins**: tick the skins you own per hero. A mod made for a skin you don't own is moved onto your base skin
+    automatically (installed switched off), and a card warns when two active mods change the same skin.
+  - **All files** view: every mod in `~mods` with what it replaces, size, clashes and an on/off switch (renames the
+    `.pak` to `.bak_repak`, the same method repak-x uses: nothing is deleted).
+  - Warns when the game is running, because it locks the files. **Launch game** starts Marvel Rivals through Steam.
 
 ## Requirements
 - Windows, Python 3.12+ with tkinter, and Pillow (`pip install pillow`).
@@ -46,6 +59,8 @@ There is also a CLI: `python mr_core.py --help`.
 | `mr_assets.py` | Hero/skin names (locres) and pictures from the game files, cached in `cache/` |
 | `mr_pak.py` | Reader for encrypted legacy `.pak` files (NetEase partial encryption, Oodle) |
 | `_b3.py` | Small pure-Python BLAKE3, used by the pak reader |
+| `mr_manage.py` | My outfits: mod contents (cached in `mods_cache.json`), outfits and add-ons, clashes, switch on/off, moving to an owned skin |
+| `mr_thumbs.py` | Outfit pictures: 3D renders in a separate process, your own pictures, cached in `cache/thumbs/` |
 | `mr_explore.py` | Mod explorer: extraction, texture decoding (inline and streamed mips), mesh geometry, UVs, sections and material colours, software renderer, Wwise banks |
 | `make_logo.py` | Generates the logo in `assets/` |
 

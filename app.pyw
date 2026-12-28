@@ -9,13 +9,15 @@ import sys
 import threading
 import traceback
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import mr_core as core  # noqa: E402
 import mr_assets
 import mr_explore  # noqa: E402
+import mr_manage  # noqa: E402
+import mr_thumbs  # noqa: E402
 
 try:
     from PIL import Image, ImageDraw, ImageTk
@@ -33,7 +35,7 @@ CARD_SEL = '#2a1b22'
 LINE = '#2a2e3b'
 TEXT = '#eef0f6'
 MUTED = '#8b91a3'
-FAINT = '#5d6273'
+FAINT = '#7d8396'
 ACCENT = '#e62437'
 ACCENT_HOVER = '#ff3a4d'
 ACCENT_DIM = '#5a1a22'
@@ -131,6 +133,22 @@ class Scrollable(tk.Frame):
         for c in self.inner.winfo_children():
             c.destroy()
         self.canvas.yview_moveto(0)
+
+    def begin(self):
+        """Start building a new content frame while the old one stays on screen; call commit() when done."""
+        self._old = self.inner
+        self.inner = tk.Frame(self.canvas, bg=self._old.cget('bg'))
+        self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+
+    def commit(self, y=0.0):
+        old = getattr(self, '_old', None)
+        self.canvas.itemconfigure(self.win, window=self.inner)
+        self._old = None
+        if old is not None and old is not self.inner:
+            old.destroy()
+        self.inner.update_idletasks()
+        self.canvas.configure(scrollregion=self.canvas.bbox('all'))
+        self.canvas.yview_moveto(y)
 
 
 class Card(tk.Frame):
@@ -381,11 +399,39 @@ class App(tk.Tk):
         self.prog.pack(fill='x')
         self.set_dot(WARN)
 
+        # tabs: the two things SkinShift does, and the big Launch button
+        tabs = tk.Frame(self, bg=HEAD)
+        tabs.pack(fill='x')
+        self.tab_btns = {}
+        for key, text in (('mods', '👗  Mes tenues'), ('move', '⇄  Déplacer un skin')):
+            f = tk.Frame(tabs, bg=HEAD, cursor='hand2')
+            f.pack(side='left', padx=(24 if key == 'mods' else 4, 4))
+            lbl = tk.Label(f, text=text, bg=HEAD, fg=MUTED, font=(FONT_D, 12, 'bold'), padx=14, pady=9, cursor='hand2')
+            lbl.pack()
+            bar = tk.Frame(f, bg=HEAD, height=3)
+            bar.pack(fill='x')
+            for w in (f, lbl):
+                w.bind('<Button-1>', lambda e, k=key: self.show_page(k))
+                w.bind('<Enter>', lambda e, l=lbl, k=key: l.configure(fg=TEXT) if self.page != k else None)
+                w.bind('<Leave>', lambda e, l=lbl, k=key: l.configure(fg=MUTED) if self.page != k else None)
+            self.tab_btns[key] = (lbl, bar)
+        self.launch_btn = Button(tabs, '▶  Lancer le jeu', self.launch_game, width=170, height=36, font_size=10, bg=HEAD)
+        self.launch_btn.pack(side='right', padx=24, pady=6)
+        tk.Frame(self, bg=LINE, height=1).pack(fill='x')
+
         self.banner = tk.Frame(self, bg=BG)
         self.banner.pack(fill='x', padx=24)
+        self.pages = tk.Frame(self, bg=BG)
+        self.pages.pack(fill='both', expand=True)
+        self.page = None
+        self.page_mods_holder = tk.Frame(self.pages, bg=BG)
+        self.manager = None
+        self.page_wait = tk.Label(self.page_mods_holder, text='Lecture de tes mods…', bg=BG, fg=MUTED, font=(FONT, 11))
+        self.page_wait.pack(pady=80)
+        pm = self.page_move = tk.Frame(self.pages, bg=BG)
 
         # body
-        body = tk.Frame(self, bg=BG)
+        body = tk.Frame(pm, bg=BG)
         body.pack(fill='both', expand=True, padx=24, pady=(10, 0))
         body.columnconfigure(0, weight=5, uniform='c')
         body.columnconfigure(1, weight=8, uniform='c')
@@ -417,7 +463,7 @@ class App(tk.Tk):
         self._tile_cols = 0
 
         # footer
-        foot = tk.Frame(self, bg=PANEL)
+        foot = tk.Frame(pm, bg=PANEL)
         foot.pack(fill='x', padx=24, pady=14)
         inner = tk.Frame(foot, bg=PANEL)
         inner.pack(fill='x', padx=18, pady=14)
@@ -437,14 +483,55 @@ class App(tk.Tk):
         self.summary_sub.pack(fill='x')
         self.run_btn.set_enabled(False)
 
-        logbar = tk.Frame(self, bg=BG)
+        logbar = tk.Frame(pm, bg=BG)
         logbar.pack(fill='x', padx=24, pady=(0, 4))
         self.log_toggle = tk.Label(logbar, text='▸ Journal', bg=BG, fg=FAINT, font=(FONT, 9), cursor='hand2')
         self.log_toggle.pack(side='left')
         self.log_toggle.bind('<Button-1>', lambda e: self.toggle_log())
-        self.log = tk.Text(self, height=9, bg=PANEL, fg=MUTED, insertbackground=TEXT, relief='flat', font=('Consolas', 9),
+        self.log = tk.Text(pm, height=9, bg=PANEL, fg=MUTED, insertbackground=TEXT, relief='flat', font=('Consolas', 9),
                            state='disabled', padx=12, pady=8, highlightthickness=0)
         self.log_shown = False
+        self.show_page(self.settings.get('page', 'mods'))
+
+    # ------------------------------------------------------------------ pages
+    def show_page(self, key):
+        if key == self.page:
+            return
+        if self.page == 'mods' and self.manager is not None:
+            self.manager.leave()
+        self.page = key
+        for k, (lbl, bar) in self.tab_btns.items():
+            on = k == key
+            lbl.configure(fg=TEXT if on else MUTED)
+            bar.configure(bg=ACCENT if on else '#12141c')
+        self.page_mods_holder.pack_forget()
+        self.page_move.pack_forget()
+        if key == 'mods':
+            self.page_mods_holder.pack(fill='both', expand=True)
+            if self.manager is not None:
+                self.manager.scan()
+        else:
+            self.page_move.pack(fill='both', expand=True)
+        self.settings['page'] = key            # saved with the other settings
+
+    def ensure_manager(self):
+        """The 'Mes tenues' page is built once the game folder is known."""
+        if self.manager is None and self.retoc and os.path.isdir(self.paks_var.get()):
+            self.page_wait.destroy()
+            self.manager = ModsManager(self, self.page_mods_holder)
+            self.manager.pack(fill='both', expand=True)
+
+    def launch_game(self):
+        if mr_manage.game_running():
+            messagebox.showinfo(APP_NAME, 'Marvel Rivals est déjà lancé.\nLes changements de tenues comptent au prochain lancement : '
+                                          'ferme le jeu puis relance-le d\'ici.')
+            return
+        try:
+            os.startfile('steam://rungameid/2767030')
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f'Impossible de lancer le jeu via Steam : {e}')
+            return
+        self.status_var.set('Lancement de Marvel Rivals…')
 
     def _section(self, parent, num, title, sub):
         f = tk.Frame(parent, bg=PANEL)
@@ -689,6 +776,10 @@ class App(tk.Tk):
                 self.set_mod(self.mods[keep])
             elif not self.mod and found:
                 self.set_mod(found[0])
+            if self.manager is None:
+                self.ensure_manager()
+            elif self.page == 'mods':
+                self.manager.scan()
         self.background('Lecture des fichiers du jeu…', job, done)
 
     def show_incomplete(self):
@@ -748,7 +839,7 @@ class App(tk.Tk):
         self._fill_hero_chips()
         shown = 0
         for base, m in sorted(self.mods.items(), key=lambda kv: (self.hero_name(kv[1].hero), kv[0].lower())):
-            hay = f'{base} {pretty_mod_name(base)} {self.hero_name(m.hero)} {self.skin_label(m.skin)}'.lower()
+            hay = f'{base} {self.mod_label(base)} {self.hero_name(m.hero)} {self.skin_label(m.skin)}'.lower()
             if q and q not in hay:
                 continue
             if self.hero_filter and m.hero != self.hero_filter:
@@ -762,8 +853,8 @@ class App(tk.Tk):
             tk.Label(card, image=spic, bg=CARD).pack(side='right', padx=10)
             txt = tk.Frame(card, bg=CARD)
             txt.pack(side='left', fill='x', expand=True, pady=8)
-            tk.Label(txt, text=pretty_mod_name(base), bg=CARD, fg=TEXT, font=(FONT_D, 11, 'bold'), anchor='w').pack(fill='x')
-            if pretty_mod_name(base).lower() != self.hero_name(m.hero).lower():
+            tk.Label(txt, text=self.mod_label(base), bg=CARD, fg=TEXT, font=(FONT_D, 11, 'bold'), anchor='w').pack(fill='x')
+            if self.mod_label(base).lower() != self.hero_name(m.hero).lower():
                 tk.Label(txt, text=self.hero_name(m.hero), bg=CARD, fg=ACCENT, font=(FONT, 9, 'bold'), anchor='w').pack(fill='x')
             tk.Label(txt, text=f'remplace : {self.skin_label(m.skin)}', bg=CARD, fg=MUTED, font=(FONT, 8), anchor='w').pack(fill='x')
             if re.search(r'_to_\d{7}_\d+_P$', base):
@@ -1014,11 +1105,1044 @@ class App(tk.Tk):
         if base:
             w.open_mod(base)
 
+    def open_manager(self):
+        self.show_page('mods')
+
+    def mod_label(self, base):
+        own = self.settings.get('mod_labels', {}).get(base)
+        if own:
+            return own
+        m = re.match(r'(.+)_to_(\d{7})(_\d+_P)$', base)
+        if m:                                   # a version moved by SkinShift: say where it was moved
+            orig = m.group(1) + m.group(3)
+            return f'{self.settings.get("mod_labels", {}).get(orig) or pretty_mod_name(orig)} → {self.skin_label(m.group(2))}'
+        return pretty_mod_name(base)
+
     def _restore_run_text(self):
         if self.busy:
             self.after(200, self._restore_run_text)
         else:
             self.run_btn.set_text('Créer le mod')
+
+
+# ---------------------------------------------------------------- mods manager window
+
+KIND_TEXT = {'son': 'sons / voix', 'interface': 'interface / réglages', 'autre': 'autre contenu (effets, animations…)'}
+
+
+class ModsManager(tk.Frame):
+    """Every installed mod by hero: what it replaces, clashes between mods, switch on/off, rename, move to another skin."""
+
+    FILTERS = (('all', 'Tous'), ('fav', '★ Favoris'), ('on', 'Actifs'), ('off', 'Désactivés'), ('clash', 'Conflits'))
+
+    def __init__(self, app, parent):
+        super().__init__(parent, bg=BG)
+        self.app = app
+        self.entries = {}
+        self.running = False
+        self.changed = False
+        self.scanning = False
+        self.filter = 'all'
+        self.view = 'outfits'
+        self.thumb_busy = False
+        self.thumb_failed = set()
+        self.show_colors = set()
+        self.only_fav = False
+        self.stars, self.pics, self.opt_rows = {}, {}, {}
+        self._sig = None
+        self.moving, self.move_failed = set(), {}
+        self.pic_idx = {}
+        self.outs = {}
+        self.q_var = tk.StringVar()
+        self._q_after = None
+        self.q_var.trace_add('write', lambda *a: self._search_later())
+        self._build()
+        self.scan()
+
+    # ------------------------------------------------------------ layout
+    def _build(self):
+        self.notice = tk.Frame(self, bg=BG)
+        self.notice.pack(fill='x', padx=24)
+
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill='x', padx=24, pady=(14, 8))
+        self.chips = tk.Frame(bar, bg=BG)
+        self.chips.pack(side='left')
+        Button(bar, '📁  ~mods', lambda: self.app.open_folder(self.mods_dir()), primary=False, width=96, height=32,
+               font_size=9, bg=BG).pack(side='right')
+        Button(bar, '⟳  Actualiser', lambda: self.scan(force=True), primary=False, width=112, height=32, font_size=9, bg=BG).pack(side='right', padx=8)
+        sb = tk.Frame(bar, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        sb.pack(side='right', padx=8)
+        tk.Label(sb, text='⌕', bg=CARD, fg=MUTED, font=(FONT, 12)).pack(side='left', padx=(8, 4))
+        ent = tk.Entry(sb, textvariable=self.q_var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat', width=24,
+                       font=(FONT, 10))
+        ent.pack(side='left', ipady=5, padx=(0, 8))
+        hint = tk.Label(sb, text='Rechercher…', bg=CARD, fg=FAINT, font=(FONT, 10), cursor='xterm')
+        hint.bind('<Button-1>', lambda e: ent.focus_set())
+
+        def show_hint(*a):
+            if self.q_var.get() or self.focus_get() is ent:
+                hint.place_forget()
+            else:
+                hint.place(in_=ent, x=2, rely=0.5, anchor='w')
+        self.q_var.trace_add('write', show_hint)
+        ent.bind('<FocusIn>', show_hint)
+        ent.bind('<FocusOut>', show_hint)
+        self.after(50, show_hint)
+
+        self.list = Scrollable(self, bg=BG)
+        self.list.pack(fill='both', expand=True, padx=(24, 8), pady=(0, 6))
+        self.foot = tk.Label(self, text='', bg=BG, fg=FAINT, font=(FONT, 8), anchor='w', justify='left')
+        self.foot.pack(fill='x', padx=26, pady=(0, 10))
+
+    def _chips(self):
+        for c in self.chips.winfo_children():
+            c.destroy()
+        for key, text in (('outfits', '👗  Tenues'), ('files', '📄  Tous les fichiers')):
+            sel = key == self.view
+            lbl = tk.Label(self.chips, text=text, bg=TEXT if sel else CARD, fg=BG if sel else MUTED,
+                           font=(FONT, 9, 'bold'), padx=12, pady=5, cursor='hand2')
+            lbl.pack(side='left', padx=(0, 6))
+            lbl.bind('<Button-1>', lambda e, k=key: self.set_view(k))
+        if self.view != 'files':
+            tk.Frame(self.chips, bg=LINE, width=2, height=24).pack(side='left', padx=(6, 12))
+            n = len(self.favs())
+            lbl = tk.Label(self.chips, text=f'★  Favoris  {n}', bg=GOLD if self.only_fav else CARD,
+                           fg=BG if self.only_fav else (GOLD if n else MUTED), font=(FONT, 9, 'bold'), padx=12, pady=5, cursor='hand2')
+            lbl.pack(side='left')
+            lbl.bind('<Button-1>', lambda e: self._toggle_only_fav())
+            return
+        tk.Frame(self.chips, bg=LINE, width=2, height=24).pack(side='left', padx=(6, 12))
+        es = list(self.entries.values())
+        counts = {'all': len(es), 'on': sum(e.enabled for e in es), 'off': sum(not e.enabled for e in es),
+                  'clash': sum(bool(e.conflicts) for e in es), 'fav': sum(self.mod_ref(e).key in self.favs() for e in es)}
+        for key, text in self.FILTERS:
+            sel = key == self.filter
+            hot = key == 'clash' and counts['clash']
+            fg = 'white' if sel else (ACCENT if hot else MUTED)
+            lbl = tk.Label(self.chips, text=f'{text}  {counts[key]}', bg=ACCENT if sel else CARD, fg=fg,
+                           font=(FONT, 9, 'bold'), padx=12, pady=5, cursor='hand2')
+            lbl.pack(side='left', padx=(0, 6))
+            lbl.bind('<Button-1>', lambda e, k=key: self.set_filter(k))
+
+    # ------------------------------------------------------------ outfits view (visual)
+    def _search_later(self):
+        if self._q_after:
+            self.after_cancel(self._q_after)
+        self._q_after = self.after(300, self.fill)
+
+    def set_view(self, v):
+        self.view = v
+        self.fill()
+
+    def outfit_name(self, o):
+        own = self.app.settings.get('outfit_names', {}).get(o.key)
+        if own:
+            return own
+        if o.wear is None:
+            sk = self.app.skin_label(o.skin)
+            if o.skin == mr_manage.base_skin(o.hero) or sk.lower() in ('skin de base', self.app.hero_name(o.hero).lower()):
+                return f'{self.app.hero_name(o.hero)} · d\'origine'
+            return f'{sk} · d\'origine'
+        n = self.app.mod_label(o.wear.base)
+        for s in (' → skin de base', ' (fichier principal)'):
+            n = n.replace(s, '')
+        hero = self.app.hero_name(o.hero)
+        return n[len(hero) + 3:] if n.startswith(hero + ' · ') else n
+
+    def fill_outfits(self):
+        y = self.list.canvas.yview()[0]
+        self.list.begin()
+        self.stars, self.pics, self.opt_rows = {}, {}, {}
+        self._chips()
+        outs, extras, unusable = mr_manage.outfits(self.entries, self.app.settings.get('owned_skins', {}))
+        self.outs = outs
+        q = self.q_var.get().strip().lower()
+        heroes = sorted(set(outs) | set(extras), key=lambda h: self.app.hero_name(h).lower())
+        shown = 0
+        cols = max(1, int((self.list.canvas.winfo_width() or 1000) // int(330 * self.app.scale)))
+        for hero in heroes:
+            favs = self.favs()
+            lst = [o for o in outs.get(hero, [])
+                   if (not q or q in (self.outfit_name(o) + ' ' + self.app.hero_name(hero)).lower())
+                   and (not self.only_fav or o.key in favs)]
+            lst.sort(key=lambda o: o.key not in favs)          # favourites first (stable: original order kept)
+            if self.only_fav and not lst:
+                continue
+            ex = [a for a in extras.get(hero, []) if not q or q in (self.app.mod_label(a.base) + ' ' + self.app.hero_name(hero)).lower()]
+            if not lst and not ex:
+                continue
+            shown += 1
+            head = tk.Frame(self.list.inner, bg=BG)
+            head.pack(fill='x', pady=(14, 6), padx=(0, 8))
+            pic = self.app.img.get(self.app.assets.hero_pic(hero), 34, 8, self.app.hero_name(hero))
+            tk.Label(head, image=pic, bg=BG).pack(side='left', padx=(0, 10))
+            tk.Label(head, text=self.app.hero_name(hero).upper(), bg=BG, fg=TEXT, font=(FONT_TITLE, 14)).pack(side='left')
+            n_skins = len({o.skin for o in lst})
+            tk.Label(head, text=f'   {len(lst)} tenue(s)  ·  une seule portée à la fois' + (f' par skin' if n_skins > 1 else ''),
+                     bg=BG, fg=MUTED, font=(FONT, 9)).pack(side='left')
+            known = hero in self.app.settings.get('owned_skins', {})
+            n_own = len(self.app.settings.get('owned_skins', {}).get(hero, [])) + 1
+            b = Button(head, f'🎽  Mes skins ({n_own})' if known else '🎽  Quels skins as-tu ?', lambda h=hero: self.owned_dialog(h),
+                       primary=False, width=170, height=30, font_size=9, bg=BG)
+            b.pack(side='right')
+            Tooltip(b, 'Coche les skins que tu possèdes : un mod fait pour un skin que tu n\'as pas sera mis sur ton skin automatiquement')
+            grid = tk.Frame(self.list.inner, bg=BG)
+            grid.pack(fill='x', padx=(0, 8))
+            for i, o in enumerate(lst):
+                card = self._outfit_card(grid, o)
+                card.grid(row=i // cols, column=i % cols, sticky='nsew', padx=(0, 10), pady=(0, 10))
+            for c in range(cols):
+                grid.columnconfigure(c, weight=1, uniform='o')
+            if ex:
+                self._extras(hero, ex)
+        if unusable and not q:
+            f = tk.Frame(self.list.inner, bg=BG)
+            f.pack(fill='x', pady=(18, 4))
+            tk.Label(f, text='INUTILISABLES CHEZ TOI', bg=BG, fg=MUTED, font=(FONT_TITLE, 11)).pack(anchor='w')
+            tk.Label(f, text='Recolorations de skins que tu n\'as pas, sans modèle 3D à déplacer : ' +
+                     ', '.join(self.app.mod_label(a.base) for a in unusable), bg=BG, fg=FAINT, font=(FONT, 8),
+                     anchor='w', justify='left', wraplength=int(900 * self.app.scale)).pack(fill='x')
+        if not shown:
+            tk.Label(self.list.inner, text='Aucune tenue.' if not q else 'Aucune tenue ne correspond.', bg=BG, fg=MUTED,
+                     font=(FONT, 10)).pack(pady=40)
+        self.foot.configure(text='« Porter » active la tenue et ce dont elle a besoin, et désactive les autres tenues du même skin. '
+                                 'Les changements comptent au prochain lancement du jeu.')
+        self.list.commit(y)
+        self._schedule_thumbs(300)
+        if self.app.settings.get('auto_move', True):
+            self.after(800, self._auto_move)
+
+    def _outfit_card(self, parent, o):
+        s = self.app.scale
+        on = mr_manage.worn(self.entries, o)
+        card = tk.Frame(parent, bg=CARD, highlightthickness=2, highlightbackground=OK if on else CARD)
+        # picture
+        w, h = int(310 * s), int(206 * s)
+        base = o.picture_base
+        gallery = self.gallery(o)
+        i = self.pic_idx.get(o.key, 0) % len(gallery) if gallery else 0
+        path = gallery[i] if gallery else None
+        photo = self._picture(path, w, h, waiting=base is not None and path is None and base not in self.thumb_failed)
+        holder = tk.Frame(card, bg='#14161d')
+        holder.pack(fill='x')
+        pic = tk.Label(holder, image=photo, bg='#14161d')
+        pic.image = photo
+        pic.pack(fill='x')
+        pic.bind('<Double-Button-1>', lambda e: self.pick_picture(o))
+        if base:
+            self.pics.setdefault(base, []).append((pic, w, h))
+        card.bind('<Button-3>', lambda e: self._outfit_menu(o, e))
+        pic.bind('<Button-3>', lambda e: self._outfit_menu(o, e))
+        if len(gallery) > 1:                    # several pictures: arrows + counter, changed in place
+            count = tk.Label(holder, text=f'{i + 1} / {len(gallery)}', bg='#000000', fg='white', font=(FONT, 8, 'bold'), padx=6)
+            count.place(relx=0.5, rely=1.0, y=-6, anchor='s')
+
+            def step(d, o=o, pic=pic, count=count):
+                g = self.gallery(o)
+                if not g:
+                    return
+                k = (self.pic_idx.get(o.key, 0) + d) % len(g)
+                self.pic_idx[o.key] = k
+                ph = self._picture(g[k], w, h)
+                pic.configure(image=ph)
+                pic.image = ph
+                count.configure(text=f'{k + 1} / {len(g)}')
+            for txt, d, rx, anc in (('‹', -1, 0.0, 'w'), ('›', 1, 1.0, 'e')):
+                a = tk.Label(holder, text=txt, bg='#000000', fg='white', font=(FONT, 16, 'bold'), padx=8, cursor='hand2')
+                a.place(relx=rx, rely=0.5, x=6 if d < 0 else -6, anchor=anc)
+                a.bind('<Button-1>', lambda e, d=d, step=step: step(d))
+        body = tk.Frame(card, bg=CARD)
+        body.pack(fill='both', expand=True, padx=12, pady=10)
+        row = tk.Frame(body, bg=CARD)
+        row.pack(fill='x')
+        fav = o.key in self.favs()
+        star = tk.Label(row, text='★' if fav else '☆', bg=CARD, fg=GOLD if fav else FAINT, font=(FONT, 14), cursor='hand2')
+        star.pack(side='left', padx=(0, 6))
+        star.bind('<Button-1>', lambda e: self.toggle_fav(o))
+        self.stars.setdefault(o.key, []).append(star)
+        name = tk.Label(row, text=self.outfit_name(o), bg=CARD, fg=TEXT, font=(FONT_D, 12, 'bold'), anchor='w', cursor='hand2',
+                        justify='left', wraplength=int(220 * s))
+        name.pack(side='left')
+        name.bind('<Double-Button-1>', lambda e: self.rename_outfit(o))
+        pen = tk.Label(row, text='✎', bg=CARD, fg=FAINT, font=(FONT, 11), cursor='hand2')
+        pen.pack(side='left', padx=(6, 0))
+        pen.bind('<Button-1>', lambda e: self.rename_outfit(o))
+        pen.bind('<Enter>', lambda e: pen.configure(fg=TEXT))
+        pen.bind('<Leave>', lambda e: pen.configure(fg=FAINT))
+        Tooltip(pen, 'Renommer')
+        pills = tk.Frame(body, bg=CARD)
+        if on:
+            Pill(pills, 'PORTÉE', '#06210f', OK).pack(side='left', padx=(0, 4))
+        if o.main is not None:
+            Pill(pills, 'DÉPLACÉ PAR SKINSHIFT', '#1a1200', GOLD).pack(side='left', padx=(0, 4))
+        if pills.winfo_children():
+            pills.pack(anchor='w', pady=(3, 0))
+        if o.locked:
+            Pill(body, 'SKIN QUE TU N\'AS PAS', 'white', ACCENT_DIM).pack(anchor='w', pady=(2, 0))
+        others = self._writers(o) if o.wear is not None and o.wear.enabled else []
+        if others:
+            tk.Label(body, text='⚠ Conflit : ' + ', '.join(self.app.mod_label(x.base) for x in others[:3])
+                     + ' modifie aussi ce skin. Clique « Porter » pour ne garder que celle-ci.',
+                     bg=CARD, fg=WARN, font=(FONT, 8), anchor='w', justify='left',
+                     wraplength=int(290 * s)).pack(fill='x', pady=(2, 0))
+        tk.Label(body, text=f'sur : {self.app.skin_label(o.skin)}' + ('  ·  le skin tel que le jeu l\'a fait' if o.wear is None else ''),
+                 bg=CARD, fg=MUTED, font=(FONT, 8), anchor='w').pack(fill='x')
+        btns = tk.Frame(body, bg=CARD)
+        btns.pack(fill='x', pady=(8, 4))
+        if o.locked:
+            if o.key in self.moving:
+                tk.Label(btns, text='⏳  Mise sur ton skin…', bg=CARD, fg=GOLD, font=(FONT, 9, 'bold')).pack(side='left')
+            else:
+                Button(btns, '⇄  Mettre sur mon skin', lambda: self.move_now(o), primary=False, width=int(170 * s), height=34,
+                       font_size=9, bg=CARD).pack(side='left')
+        elif on:
+            tk.Label(btns, text='✓  Tenue portée', bg=CARD, fg=OK, font=(FONT, 10, 'bold')).pack(side='left')
+        else:
+            Button(btns, '👕  Porter', lambda: self.wear(o), primary=False, width=int(130 * s), height=34, font_size=10,
+                   bg=CARD).pack(side='left')
+        b = Button(btns, '⋯', None, primary=False, width=36, height=34, font_size=12, bg=CARD)
+        b.command = lambda b=b: self._outfit_menu(o, None, b)
+        b.pack(side='right', padx=(4, 0))
+        Tooltip(b, 'Renommer, favori, image…')
+        b = Button(btns, '🖼', lambda: self.pick_picture(o), primary=False, width=36, height=34, font_size=10, bg=CARD)
+        b.pack(side='right', padx=(4, 0))
+        Tooltip(b, 'Ajouter tes images (plusieurs possibles) · flèches ‹ › sur l\'image pour les faire défiler')
+        if o.options:
+            tk.Label(body, text='OPTIONS', bg=CARD, fg=FAINT, font=(FONT, 7, 'bold'), anchor='w').pack(fill='x', pady=(6, 0))
+            for a in o.options:
+                self._option_row(body, a, o.options, mr_manage.explain(a.base) or self.app.mod_label(a.base))
+        if o.colors:
+            key = o.key
+            open_ = key in self.show_colors
+            t = tk.Label(body, text=('▾' if open_ else '▸') + f'  Recolorations possibles ({len(o.colors)}, à tester)',
+                         bg=CARD, fg=MUTED, font=(FONT, 8, 'bold'), anchor='w', cursor='hand2')
+            t.pack(fill='x', pady=(6, 0))
+            t.bind('<Button-1>', lambda e: self._toggle_colors(key))
+            if open_:
+                for a in o.colors:
+                    self._option_row(body, a, o.colors, self.app.mod_label(a.base))
+        return card
+
+    def _option_row(self, parent, a, pool, text):
+        r = tk.Frame(parent, bg=CARD, cursor='hand2')
+        r.pack(fill='x', pady=1)
+        box = tk.Label(r, text='☑' if a.enabled else '☐', bg=CARD, fg=ACCENT if a.enabled else MUTED, font=(FONT, 12))
+        box.pack(side='left')
+        lbl = tk.Label(r, text=text, bg=CARD, fg=TEXT if a.enabled else MUTED, font=(FONT, 9), anchor='w',
+                       justify='left', wraplength=int(250 * self.app.scale))
+        lbl.pack(side='left', fill='x', padx=(4, 0))
+        clash = mr_manage.option_clashes(self.entries, a, pool)
+        tip = (f'Une seule à la fois avec : {", ".join(self.app.mod_label(b.base) for b in clash)}' if clash else '') or a.base
+        for w in (r, box, lbl):
+            w.bind('<Button-1>', lambda e: self.set_option(a, not a.enabled, clash))
+        self.opt_rows.setdefault(a.base, []).append((box, lbl))
+        Tooltip(lbl, tip)
+
+    def _toggle_colors(self, key):
+        self.show_colors ^= {key}
+        self.fill()
+
+    def _extras(self, hero, items):
+        f = tk.Frame(self.list.inner, bg=CARD)
+        f.pack(fill='x', padx=(0, 18), pady=(0, 6))
+        tk.Label(f, text='ACCESSOIRES ET EXTRAS (peluche, icônes…) : avec n\'importe quelle tenue', bg=CARD, fg=FAINT,
+                 font=(FONT, 7, 'bold'), anchor='w').pack(fill='x', padx=12, pady=(8, 2))
+        inner = tk.Frame(f, bg=CARD)
+        inner.pack(fill='x', padx=12, pady=(0, 8))
+        for a in items:
+            self._option_row(inner, a, items, self.app.mod_label(a.base))
+
+    def _picture(self, path, w, h, waiting=False):
+        key = ('outfit', path, os.path.getmtime(path) if path and os.path.exists(path) else 0, w, h, waiting)
+        if key in self.app.img.cache:
+            return self.app.img.cache[key]
+        im = Image.new('RGB', (w, h), '#14161d')
+        if path and os.path.exists(path):
+            src = Image.open(path).convert('RGB')
+            src.thumbnail((w, h), Image.LANCZOS)
+            im.paste(src, ((w - src.width) // 2, (h - src.height) // 2))
+        d = ImageDraw.Draw(im)
+        if waiting:
+            d.text((w / 2, h / 2), 'aperçu 3D en préparation…', fill='#8b91a3', anchor='mm')
+        elif not path:
+            d.text((w / 2, h / 2), 'pas d\'aperçu', fill='#5d6273', anchor='mm')
+        photo = ImageTk.PhotoImage(im)
+        self.app.img.cache[key] = photo
+        return photo
+
+    def _schedule_thumbs(self, ms):
+        if getattr(self, '_thumb_after', None):
+            self.after_cancel(self._thumb_after)
+        self._thumb_after = self.after(ms, self._thumbs)
+
+    def _thumbs(self):
+        """Render missing outfit pictures one by one in the background (never while the game runs)."""
+        self._thumb_after = None
+        if self.thumb_busy or not self.winfo_exists() or self.view != 'outfits':
+            return
+        todo = [o for lst in getattr(self, 'outs', {}).values() for o in lst
+                if o.picture_base and not mr_thumbs.cached(o.picture_base) and o.picture_base not in self.thumb_failed
+                and not mr_thumbs.user_picture(self.pic_key(o)) and not o.recolor]
+        if not todo:
+            return
+        src = todo[0].main or todo[0].wear
+        self.thumb_busy = True
+        app = self.app
+
+        def worker():
+            if mr_manage.game_running():
+                ok, playing = None, True
+            else:
+                playing = False
+                try:
+                    ok = mr_thumbs.render_in_subprocess(app.retoc.exe, app.paks_var.get(), app.oodle_dll(), dict(src.files), src.base)
+                except Exception as ex:
+                    app.write(f'Aperçu impossible pour {src.base} : {ex}')
+                    ok = None
+
+            def done():
+                self.thumb_busy = False
+                if not self.winfo_exists():
+                    return
+                if playing:
+                    return self._schedule_thumbs(60000)      # spare the PC while playing
+                if not ok:
+                    self.thumb_failed.add(src.base)
+                for pic, w, h in self.pics.get(src.base, []):
+                    if pic.winfo_exists():
+                        ph = self._picture(ok, w, h)
+                        pic.configure(image=ph)
+                        pic.image = ph
+                self._schedule_thumbs(500)
+            app.ui(done)
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------ skins you own, automatic moves, clashes
+    def _writers(self, o):
+        """Other switched-on mods that also replace this outfit's 3D models."""
+        if o.wear is None or o.recolor:
+            return []
+        fam = {x.base for x in o.files} | {a.base for a in o.options}
+        seen, res = set(), []
+        for x in o.files:
+            for r in mr_manage.rivals(self.entries, x):
+                if r.enabled and r.base not in fam and r.base not in seen:
+                    seen.add(r.base); res.append(r)
+        mains = {m.base for m in (mr_manage.main_of(self.entries, r) for r in res) if m}
+        return [r for r in res if r.base not in mains]        # the moved copy is enough to name
+
+    def owned_dialog(self, hero):
+        app, s = self.app, self.app.scale
+        skins = app.game.hero_skins(hero) if app.game else []
+        base = mr_manage.base_skin(hero)
+        cur = set(app.settings.get('owned_skins', {}).get(hero, []))
+        w = tk.Toplevel(self)
+        w.title(f'{APP_NAME} — skins de {app.hero_name(hero)}')
+        w.configure(bg=BG)
+        w.transient(self.winfo_toplevel())
+        w.after(10, lambda: App._dark_titlebar(w))
+        tk.Label(w, text=f'QUELS SKINS DE {app.hero_name(hero).upper()} AS-TU ?', bg=BG, fg=TEXT,
+                 font=(FONT_TITLE, 14)).pack(anchor='w', padx=20, pady=(16, 2))
+        tk.Label(w, text='Clique sur ceux que tu possèdes. Un mod fait pour un skin que tu n\'as pas sera mis '
+                         'automatiquement sur ton skin de base.', bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor='w', padx=20)
+        grid = tk.Frame(w, bg=BG)
+        grid.pack(padx=20, pady=14)
+        sel = set(cur)
+
+        def tile(i, sk):
+            f = tk.Frame(grid, bg=CARD, highlightthickness=2, cursor='hand2')
+            f.grid(row=i // 4, column=i % 4, padx=5, pady=5)
+            img = app.img.get(app.assets.skin_pic(sk), 96, 10, '?')
+            pic = tk.Label(f, image=img, bg=CARD)
+            pic.pack(padx=8, pady=(8, 4))
+            name = tk.Label(f, text=app.skin_label(sk), bg=CARD, fg=TEXT, font=(FONT, 8), wraplength=int(110 * s))
+            name.pack(padx=6)
+            mark = tk.Label(f, bg=CARD, font=(FONT, 9, 'bold'))
+            mark.pack(pady=(2, 8))
+
+            def paint():
+                on = sk == base or sk in sel
+                f.configure(highlightbackground=OK if on else CARD)
+                mark.configure(text='✓ je l\'ai' + (' (de base)' if sk == base else '') if on else 'pas à moi',
+                               fg=OK if on else FAINT)
+
+            def click(e=None):
+                if sk == base:
+                    return
+                sel.symmetric_difference_update({sk})
+                paint()
+            for x in (f, pic, name, mark):
+                x.bind('<Button-1>', click)
+            paint()
+        for i, sk in enumerate(skins):
+            tile(i, sk)
+
+        def save():
+            app.settings.setdefault('owned_skins', {})[hero] = sorted(sel - {base})
+            app.save_settings()
+            w.destroy()
+            self.move_failed.clear()
+            self.fill()
+        bar = tk.Frame(w, bg=BG)
+        bar.pack(fill='x', padx=20, pady=(0, 16))
+        Button(bar, 'Enregistrer', save, width=150, height=38, font_size=10, bg=BG).pack(side='right')
+        Button(bar, 'Annuler', w.destroy, primary=False, width=110, height=38, font_size=10, bg=BG).pack(side='right', padx=8)
+
+    def move_now(self, o):
+        self.move_failed.pop(o.key, None)
+        self._start_move(o)
+
+    def _auto_move(self):
+        if not self.winfo_exists() or self.moving or self.view != 'outfits' or getattr(self, '_auto_wait', False):
+            return
+        todo = [o for lst in self.outs.values() for o in lst if o.locked and o.key not in self.move_failed]
+        if todo:
+            self._start_move(todo[0], auto=True)
+
+    def _start_move(self, o, auto=False):
+        app = self.app
+        if self.moving or app.game is None:
+            return
+        owned = [mr_manage.base_skin(o.hero)] + app.settings.get('owned_skins', {}).get(o.hero, [])
+        self.moving.add(o.key)
+        self.fill()
+        name = self.outfit_name(o)
+        app.status_var.set(f'Mise de « {name} » sur ton skin…')
+
+        def worker():
+            if mr_manage.game_running():
+                res = (None, 'le jeu est ouvert')
+            else:
+                try:
+                    res = (mr_manage.move_to_owned(app.retoc, app.paks_var.get(), app.game, o.wear, owned, log=app.write), None)
+                except Exception as ex:
+                    res = (None, str(ex))
+
+            def done():
+                self.moving.discard(o.key)
+                new, err = res
+                if err == 'le jeu est ouvert' and auto:          # try again quietly once the game is closed
+                    self._auto_wait = True
+                    app.status_var.set('Des mods attendent d\'être mis sur ton skin : ferme le jeu')
+
+                    def again():
+                        self._auto_wait = False
+                        self._auto_move()
+                    self.after(60000, again)
+                    if self.winfo_exists():
+                        self.fill()
+                    return
+                if err:
+                    self.move_failed[o.key] = err
+                    app.status_var.set(f'« {name} » : pas déplacé ({err})')
+                    if not auto:
+                        messagebox.showwarning(APP_NAME, f'« {name} » n\'a pas pu être mis sur ton skin :\n{err}', parent=self)
+                else:
+                    labels = app.settings.setdefault('mod_labels', {})
+                    if o.wear.base in labels and new not in labels:
+                        labels[new] = labels[o.wear.base]
+                    for k in ('outfit_names',):
+                        d = app.settings.get(k, {})
+                        if o.key in d:
+                            d[new] = d[o.key]
+                    if o.key in self.favs():
+                        app.settings['fav_outfits'] = sorted(self.favs() | {new})
+                    app.save_settings()
+                    app.status_var.set(f'« {name} » est prêt sur ton skin : clique sur « Porter »')
+                    self.changed = True
+                if self.winfo_exists():
+                    self.scan(force=True)
+            app.ui(done)
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------ your own names, pictures, favourites
+    @staticmethod
+    def pic_key(o):
+        return re.sub(r'[^\w.-]', '_', o.key)
+
+    @staticmethod
+    def mod_ref(e):
+        """A single mod file, handled like an outfit by the favourite / picture / rename helpers."""
+        import types
+        return types.SimpleNamespace(key='mod:' + e.base, picture_base=e.base, entry=e)
+
+    def favs(self):
+        return set(self.app.settings.get('fav_outfits', []))
+
+    def toggle_fav(self, o):
+        f = self.favs() ^ {o.key}
+        self.app.settings['fav_outfits'] = sorted(f)
+        self.app.save_settings()
+        if self.only_fav or (self.view == 'files' and self.filter == 'fav'):
+            return self.fill()
+        on = o.key in f
+        for s in self.stars.get(o.key, []):
+            s.configure(text='★' if on else '☆', fg=GOLD if on else FAINT)
+        self._chips()
+
+    def _toggle_only_fav(self):
+        self.only_fav = not self.only_fav
+        self.fill()
+
+    def rename_outfit(self, o):
+        new = simpledialog.askstring(APP_NAME, 'Nom de cette tenue (vide = nom d\'origine) :',
+                                     initialvalue=self.outfit_name(o), parent=self)
+        if new is None:
+            return
+        names = self.app.settings.setdefault('outfit_names', {})
+        if new.strip():
+            names[o.key] = new.strip()
+        else:
+            names.pop(o.key, None)
+        self.app.save_settings()
+        self.fill()
+
+    def gallery(self, o):
+        """Pictures of an outfit: the ones you added, then the automatic one."""
+        out = list(mr_thumbs.user_pictures(self.pic_key(o)))
+        base = o.picture_base
+        if base:
+            out += [p for p in mr_thumbs.user_pictures(base) if p not in out]
+            auto = os.path.join(mr_thumbs.THUMBS, base + '.png')
+            if os.path.exists(auto):
+                out.append(auto)
+        if not out and getattr(o, 'wear', 1) is None:
+            sp = self.app.assets.skin_pic(o.skin)
+            if sp:
+                out.append(sp)
+        return out
+
+    def remove_shown_picture(self, o):
+        g = self.gallery(o)
+        if not g:
+            return
+        p = g[self.pic_idx.get(o.key, 0) % len(g)]
+        if not os.path.basename(p).count('.user'):
+            messagebox.showinfo(APP_NAME, 'C\'est l\'aperçu automatique : il ne se supprime pas.', parent=self)
+            return
+        mr_thumbs.remove_picture(p)
+        self.pic_idx[o.key] = 0
+        self.fill()
+
+    def pick_picture(self, o):
+        name = self.app.mod_label(o.entry.base) if getattr(o, 'entry', None) else self.outfit_name(o)
+        fs = filedialog.askopenfilenames(parent=self, title=f'Images pour « {name} » (tu peux en choisir plusieurs)',
+                                         filetypes=[('Images', '*.png *.jpg *.jpeg *.webp *.bmp'), ('Tous', '*.*')])
+        added = 0
+        for f in fs or ():
+            try:
+                Image.open(f).verify()
+            except Exception:
+                continue
+            mr_thumbs.add_user_picture(self.pic_key(o), f)
+            added += 1
+        if fs and not added:
+            messagebox.showerror(APP_NAME, 'Aucun de ces fichiers n\'est une image lisible.', parent=self)
+        if added:
+            self.pic_idx[o.key] = len(mr_thumbs.user_pictures(self.pic_key(o))) - 1     # show the new one
+            self.fill()
+
+    def paste_picture(self, o):
+        from PIL import ImageGrab
+        try:
+            im = ImageGrab.grabclipboard()
+        except Exception:
+            im = None
+        if isinstance(im, list) and im:                     # files copied in the Explorer
+            for f in im:
+                mr_thumbs.add_user_picture(self.pic_key(o), f)
+            return self.fill()
+        if not isinstance(im, Image.Image):
+            messagebox.showinfo(APP_NAME, 'Pas d\'image dans le presse-papiers.\n\nAstuce : en jeu, Win + Maj + S pour capturer '
+                                          'ta tenue, puis reviens ici et colle.', parent=self)
+            return
+        tmp = os.path.join(mr_thumbs.THUMBS, '_clip.png')
+        os.makedirs(mr_thumbs.THUMBS, exist_ok=True)
+        im.convert('RGB').save(tmp)
+        mr_thumbs.add_user_picture(self.pic_key(o), tmp)
+        self.pic_idx[o.key] = len(mr_thumbs.user_pictures(self.pic_key(o))) - 1
+        os.remove(tmp)
+        self.fill()
+
+    def reset_picture(self, o):
+        mr_thumbs.remove_user_picture(self.pic_key(o))
+        self.fill()
+
+    def _outfit_menu(self, o, event=None, widget=None):
+        m = tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0,
+                    font=(FONT, 10))
+        fav = o.key in self.favs()
+        m.add_command(label='☆  Retirer des favoris' if fav else '★  Ajouter aux favoris', command=lambda: self.toggle_fav(o))
+        e = getattr(o, 'entry', None)
+        m.add_command(label='✎  Renommer…', command=lambda: self.rename(e) if e else self.rename_outfit(o))
+        m.add_separator()
+        m.add_command(label='🖼  Ajouter des images…', command=lambda: self.pick_picture(o))
+        m.add_command(label='📋  Coller l\'image copiée (capture)', command=lambda: self.paste_picture(o))
+        if mr_thumbs.user_picture(self.pic_key(o)):
+            m.add_command(label='🗑  Supprimer l\'image affichée', command=lambda: self.remove_shown_picture(o))
+            m.add_command(label='↺  Supprimer toutes mes images', command=lambda: self.reset_picture(o))
+        if o.picture_base:
+            m.add_separator()
+            m.add_command(label='🔍  Voir le contenu du mod', command=lambda: self.app.open_explorer(o.picture_base))
+        if event is not None:
+            x, y = event.x_root, event.y_root
+        else:
+            x, y = widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height()
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+
+    def _guard(self, fn):
+        try:
+            res = fn()
+        except mr_manage.ModLocked:
+            self.running = True
+            self._notice()
+            messagebox.showwarning(APP_NAME, 'Le jeu est ouvert et bloque ces fichiers.\nFerme Marvel Rivals puis réessaie.', parent=self)
+            return None
+        except (core.RetargetError, OSError) as ex:
+            messagebox.showerror(APP_NAME, str(ex), parent=self)
+            return None
+        self.changed = True
+        self._sig = self._folder_sig()        # our own renames: no need to read everything again
+        return res
+
+    def wear(self, o):
+        off = self._guard(lambda: mr_manage.wear(self.entries, o))
+        if off is not None:
+            self.app.write(f'Mes mods : tenue « {self.outfit_name(o)} » portée ; désactivés : {", ".join(off) or "aucun"}')
+        mr_manage.find_conflicts(self.entries)
+        self.fill()
+
+    def set_option(self, a, on, clash):
+        def go():
+            if on:
+                for b in clash:
+                    if b.enabled:
+                        mr_manage.set_enabled(b, False)
+            mr_manage.set_enabled(a, on)
+        self._guard(go)
+        mr_manage.find_conflicts(self.entries)
+        for x in [a] + list(clash):
+            for box, lbl in self.opt_rows.get(x.base, []):
+                box.configure(text='☑' if x.enabled else '☐', fg=ACCENT if x.enabled else MUTED)
+                lbl.configure(fg=TEXT if x.enabled else MUTED)
+
+    def set_filter(self, k):
+        self.filter = k
+        self.fill()
+
+    def mods_dir(self):
+        return os.path.join(self.app.paks_var.get(), '~mods')
+
+    def _notice(self):
+        for c in self.notice.winfo_children():
+            c.destroy()
+        if self.running:
+            color, text = ACCENT, ('Le jeu est ouvert : il bloque ses fichiers. Ferme Marvel Rivals pour activer ou '
+                                   'désactiver des mods, puis clique sur « Actualiser ».')
+        else:
+            color, text = OK, ('Choisis une tenue avec « Porter », puis lance le jeu : les changements comptent au prochain lancement.')
+        f = tk.Frame(self.notice, bg=CARD, highlightthickness=1, highlightbackground=color)
+        f.pack(fill='x', pady=(10, 0))
+        tk.Frame(f, bg=color, width=4).pack(side='left', fill='y')
+        tk.Label(f, text=text, bg=CARD, fg=TEXT, font=(FONT, 9), justify='left', anchor='w',
+                 wraplength=int(900 * self.app.scale)).pack(side='left', fill='x', expand=True, padx=12, pady=8)
+
+    # ------------------------------------------------------------ data
+    def _folder_sig(self):
+        try:
+            return tuple(sorted((x.name, x.stat().st_size, x.stat().st_mtime_ns) for x in os.scandir(self.mods_dir())))
+        except OSError:
+            return None
+
+    def scan(self, force=False):
+        """Read ~mods again, only if something changed there (or when asked with the Refresh button)."""
+        if self.scanning:
+            return
+        sig = self._folder_sig()
+        if not force and self.entries and sig == self._sig:
+            return
+        self._sig = sig
+        self.scanning = True
+        if not self.entries:
+            self.list.clear()
+            tk.Label(self.list.inner, text='Lecture des mods…', bg=BG, fg=MUTED, font=(FONT, 10)).pack(pady=40)
+        app = self.app
+
+        def worker():
+            try:
+                es = mr_manage.find(self.mods_dir())
+                sc = mr_manage.Scanner(app.retoc, app.oodle_dll())
+                for e in es.values():
+                    sc.read(e)
+                sc.save()
+                mr_manage.find_conflicts(es)
+                res = (es, mr_manage.game_running(), None)
+            except Exception:
+                res = ({}, False, traceback.format_exc())
+            app.ui(lambda: self._scanned(*res))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _scanned(self, es, running, err):
+        self.scanning = False
+        if not self.winfo_exists():
+            return
+        if err:
+            app_err = err[-1200:]
+            self.app.write('ERREUR (Mes mods) : ' + err)
+            messagebox.showerror('Erreur', app_err, parent=self)
+        self.entries, self.running = es, running
+        self._notice()
+        self.fill()
+
+    # ------------------------------------------------------------ list
+    def _match(self, e):
+        if self.filter == 'on' and not e.enabled:
+            return False
+        if self.filter == 'off' and e.enabled:
+            return False
+        if self.filter == 'clash' and not e.conflicts:
+            return False
+        if self.filter == 'fav' and self.mod_ref(e).key not in self.favs():
+            return False
+        q = self.q_var.get().strip().lower()
+        if q:
+            hay = ' '.join([e.base, self.app.mod_label(e.base), self.app.hero_name(e.hero) if e.hero else '']
+                           + [self.app.skin_label(s) for _, s in e.skins]).lower()
+            return q in hay
+        return True
+
+    def fill(self):
+        if not self.winfo_exists():
+            return
+        if self.view == 'outfits':
+            return self.fill_outfits()
+        y = self.list.canvas.yview()[0]
+        self.list.begin()
+        self.stars, self.pics, self.opt_rows = {}, {}, {}
+        self._chips()
+        groups = {}
+        for e in self.entries.values():
+            if not self._match(e):
+                continue
+            key = 'zz_incomplete' if not e.complete else (e.hero or 'zz_other')
+            groups.setdefault(key, []).append(e)
+
+        def gname(k):
+            return {'zz_incomplete': '~2', 'zz_other': '~1'}.get(k) or self.app.hero_name(k).lower()
+        favs = self.favs()
+        for k in sorted(groups, key=gname):
+            self._group(k, sorted(groups[k], key=lambda e: (self.mod_ref(e).key not in favs, not e.enabled,
+                                                       self.app.mod_label(e.base).lower())))
+        if not groups:
+            msg = 'Aucun mod ne correspond.' if self.entries else 'Aucun mod dans ~mods.'
+            tk.Label(self.list.inner, text=msg, bg=BG, fg=MUTED, font=(FONT, 10)).pack(pady=40)
+        es = self.entries.values()
+        self.foot.configure(text=f'{sum(e.enabled for e in es)} actif(s) · {sum(not e.enabled for e in es)} désactivé(s) · '
+                                 f'désactiver = le .pak est renommé en .bak_repak (même méthode que repak-x), rien n\'est supprimé')
+        self.list.commit(y)
+
+    def _group(self, key, items):
+        head = tk.Frame(self.list.inner, bg=BG)
+        head.pack(fill='x', pady=(14, 4), padx=(0, 8))
+        if key == 'zz_incomplete':
+            title, sub, pic = 'FICHIERS INCOMPLETS', 'il manque le .pak, le .utoc ou le .ucas : le jeu les ignore', None
+        elif key == 'zz_other':
+            title, sub, pic = 'AUTRES MODS', 'sons, interface, effets, plusieurs héros…', None
+        else:
+            title, sub = self.app.hero_name(key).upper(), ''
+            pic = self.app.img.get(self.app.assets.hero_pic(key), 30, 8, self.app.hero_name(key))
+        if pic:
+            tk.Label(head, image=pic, bg=BG).pack(side='left', padx=(0, 10))
+        tk.Label(head, text=title, bg=BG, fg=TEXT, font=(FONT_TITLE, 12)).pack(side='left')
+        n_on = sum(e.enabled for e in items)
+        tk.Label(head, text=f'  {n_on}/{len(items)} actif(s)' + (f'  ·  {sub}' if sub else ''), bg=BG, fg=MUTED,
+                 font=(FONT, 9)).pack(side='left')
+        for e in items:
+            self._card(e)
+
+    def _describe(self, e):
+        if e.error:
+            return 'contenu illisible : ' + e.error
+        if not e.complete:
+            have = ', '.join(sorted(x.lstrip('.') for x in e.files))
+            return f'fichiers présents : {have}'
+        if e.kind in ('skin', 'retouche'):
+            skins = sorted(e.mesh_skins if e.kind == 'skin' else e.skins)
+            names = [self.app.skin_label(s) for _, s in skins]
+            many = len({h for h, _ in skins}) > 1
+            if many:
+                names = [f'{self.app.hero_name(h)} · {self.app.skin_label(s)}' for h, s in skins]
+            txt = ', '.join(names[:3]) + (f' +{len(names) - 3}' if len(names) > 3 else '')
+            return ('remplace : ' if e.kind == 'skin' else 'retouche (textures, physique…) : ') + txt
+        return KIND_TEXT.get(e.kind, e.kind)
+
+    def _card(self, e):
+        model_clash = any(c[1] == 'model' for c in e.conflicts)
+        border = ACCENT if model_clash else (WARN if e.conflicts else CARD)
+        card = tk.Frame(self.list.inner, bg=CARD, highlightthickness=1, highlightbackground=border)
+        card.pack(fill='x', pady=3, padx=(0, 8))
+        dim = not e.enabled
+        skins = sorted(e.mesh_skins or e.skins)
+        if len(skins) == 1:
+            path = self.app.assets.skin_pic(skins[0][1]) or self.app.assets.hero_pic(skins[0][0])
+        elif e.hero:
+            path = self.app.assets.hero_pic(e.hero)
+        else:
+            path = None
+        ref = self.mod_ref(e)
+        main = mr_manage.main_of(self.entries, e)
+        path = (mr_thumbs.user_picture(self.pic_key(ref)) or mr_thumbs.cached(e.base)
+                or (main and mr_thumbs.cached(main.base)) or path)
+        label = self.app.mod_label(e.base)
+        initials = ''.join(w[0] for w in label.split()[:2]) or '?'
+        pic = tk.Label(card, image=self.app.img.get(path, 48, 10, initials, dim=dim), bg=CARD, cursor='hand2')
+        pic.pack(side='left', padx=10, pady=8)
+        pic.bind('<Double-Button-1>', lambda ev: self.pick_picture(ref))
+        Tooltip(pic, 'Double-clic : mettre ta propre image · clic droit : plus d\'options')
+        for w in (card, pic):
+            w.bind('<Button-3>', lambda ev: self._outfit_menu(ref, ev))
+
+        right = tk.Frame(card, bg=CARD)
+        right.pack(side='right', padx=10)
+        mid = tk.Frame(card, bg=CARD)
+        mid.pack(side='left', fill='x', expand=True, pady=8)
+
+        row = tk.Frame(mid, bg=CARD)
+        row.pack(fill='x')
+        fav = ref.key in self.favs()
+        star = tk.Label(row, text='★' if fav else '☆', bg=CARD, fg=GOLD if fav else FAINT, font=(FONT, 13), cursor='hand2')
+        star.pack(side='left', padx=(0, 6))
+        star.bind('<Button-1>', lambda ev: self.toggle_fav(ref))
+        self.stars.setdefault(ref.key, []).append(star)
+        tk.Label(row, text=label, bg=CARD, fg=TEXT if e.enabled else MUTED, font=(FONT_D, 11, 'bold'), anchor='w').pack(side='left')
+        pen = tk.Label(row, text='✎', bg=CARD, fg=FAINT, font=(FONT, 10), cursor='hand2')
+        pen.pack(side='left', padx=6)
+        pen.bind('<Button-1>', lambda ev: self.rename(e))
+        Tooltip(pen, 'Renommer')
+        if re.search(r'_to_\d{7}_\d+_P$', e.base):
+            Pill(row, 'CRÉÉ PAR SKINSHIFT', '#1a1200', GOLD).pack(side='left', padx=4)
+        if e.legacy:
+            Pill(row, 'ANCIEN FORMAT .PAK', MUTED, '#262a36').pack(side='left', padx=4)
+        if not e.enabled and e.complete:
+            Pill(row, 'DÉSACTIVÉ', MUTED, '#262a36').pack(side='left', padx=4)
+
+        size = e.size / 1e6
+        tk.Label(mid, text=f'{self._describe(e)}  ·  {size:.1f} Mo', bg=CARD, fg=MUTED, font=(FONT, 9),
+                 anchor='w', justify='left', wraplength=int(560 * self.app.scale)).pack(fill='x')
+        if label != e.base:
+            tk.Label(mid, text=e.base, bg=CARD, fg=FAINT, font=(FONT, 7), anchor='w').pack(fill='x')
+        models = [self.app.mod_label(b) for b, sev, _ in e.conflicts if sev == 'model']
+        files = [(self.app.mod_label(b), n) for b, sev, n in e.conflicts if sev == 'files']
+        if models:
+            tk.Label(mid, text='⚠  Même modèle que : ' + ', '.join(models) + '  →  un seul s\'affichera en jeu. '
+                     'Désactive-en un, ou déplace-le sur un autre skin (⇄).', bg=CARD, fg=ACCENT, font=(FONT, 9, 'bold'),
+                     anchor='w', justify='left', wraplength=int(560 * self.app.scale)).pack(fill='x', pady=(3, 0))
+        if files:
+            tk.Label(mid, text='◆  Fichiers en commun avec : ' + ', '.join(f'{n} ({k})' for n, k in files)
+                     + '  →  normal si c\'est un add-on du même mod, sinon l\'un écrase l\'autre.', bg=CARD, fg=WARN,
+                     font=(FONT, 8), anchor='w', justify='left', wraplength=int(560 * self.app.scale)).pack(fill='x', pady=(3, 0))
+
+        dep = mr_manage.main_of(self.entries, e)
+        if dep:
+            tk.Label(mid, text=f's\'appuie sur : {self.app.mod_label(dep.base)}' + ('' if dep.enabled else '  (désactivé : « Utiliser » le réactive)'),
+                     bg=CARD, fg=FAINT if dep.enabled else WARN, font=(FONT, 8), anchor='w').pack(fill='x', pady=(2, 0))
+        ams = mr_manage.addon_mains(self.entries, e) if e.complete else []
+        if ams:
+            tk.Label(mid, text='add-on de : ' + ', '.join(self.app.mod_label(m.base) for m in ams),
+                     bg=CARD, fg=FAINT, font=(FONT, 8), anchor='w').pack(fill='x', pady=(2, 0))
+        rv = mr_manage.rivals(self.entries, e) if e.complete else []
+        if rv:
+            tk.Label(mid, text='Autres versions de ce modèle : ' + ', '.join(self.app.mod_label(o.base) for o in rv)
+                     + '  (une seule à la fois)', bg=CARD, fg=FAINT, font=(FONT, 8), anchor='w', justify='left',
+                     wraplength=int(560 * self.app.scale)).pack(fill='x', pady=(2, 0))
+        if e.complete:
+            var = tk.BooleanVar(value=e.enabled)
+            Toggle(right, 'Actif' if e.enabled else 'Off', var, bg=CARD).pack(side='right', padx=(10, 0))
+            var.trace_add('write', lambda *a: self.toggle(e, var))
+            if (rv or dep) and not (e.enabled and (not dep or dep.enabled) and not any(o.enabled for o in rv)):
+                b = Button(right, '★  Utiliser', lambda: self.use_only(e), primary=True, width=104, height=32,
+                           font_size=9, bg=CARD)
+                b.pack(side='right', padx=3)
+                Tooltip(b, 'Active ce mod et désactive les autres versions du même modèle')
+            Button(right, '🔍', lambda: self.app.open_explorer(e.base), primary=False, width=36, height=32,
+                   font_size=10, bg=CARD).pack(side='right', padx=3)
+            if e.kind == 'skin' and len(e.mesh_skins) == 1:
+                b = Button(right, '⇄', lambda: self.move(e), primary=False, width=36, height=32, font_size=12, bg=CARD)
+                b.pack(side='right', padx=3)
+                Tooltip(b, 'Mettre ce mod sur un autre skin du héros')
+
+    # ------------------------------------------------------------ actions
+    def toggle(self, e, var):
+        want = var.get()
+        if want == e.enabled:
+            return
+        try:
+            mr_manage.set_enabled(e, want)
+        except mr_manage.ModLocked:
+            self.running = True
+            self._notice()
+            messagebox.showwarning(APP_NAME, 'Le jeu est ouvert et bloque ce fichier.\nFerme Marvel Rivals puis réessaie.', parent=self)
+        except (core.RetargetError, OSError) as ex:
+            messagebox.showerror(APP_NAME, str(ex), parent=self)
+        else:
+            self.changed = True
+            self.app.write(f'Mes mods : {e.base} {"activé" if want else "désactivé"}')
+        mr_manage.find_conflicts(self.entries)
+        self.after(1, self.fill)       # rebuild outside the variable's trace callback
+
+    def use_only(self, e):
+        try:
+            off = mr_manage.use_only(self.entries, e)
+        except mr_manage.ModLocked:
+            self.running = True
+            self._notice()
+            messagebox.showwarning(APP_NAME, 'Le jeu est ouvert et bloque ces fichiers.\nFerme Marvel Rivals puis réessaie.', parent=self)
+        except (core.RetargetError, OSError) as ex:
+            messagebox.showerror(APP_NAME, str(ex), parent=self)
+        else:
+            self.changed = True
+            self.app.write(f'Mes mods : {e.base} activé, désactivés : {", ".join(off) or "aucun"}')
+        mr_manage.find_conflicts(self.entries)
+        self.fill()
+
+    def rename(self, e):
+        cur = self.app.mod_label(e.base)
+        new = simpledialog.askstring(APP_NAME, 'Nom affiché pour ce mod (le fichier n\'est pas renommé) :',
+                                     initialvalue=cur, parent=self)
+        if new is None:
+            return
+        labels = self.app.settings.setdefault('mod_labels', {})
+        if new.strip() and new.strip() != pretty_mod_name(e.base):
+            labels[e.base] = new.strip()
+        else:
+            labels.pop(e.base, None)
+        self.app.save_settings()
+        self.fill()
+        self.app.fill_mods()
+
+    def move(self, e):
+        if not e.enabled:
+            messagebox.showinfo(APP_NAME, 'Active ce mod d\'abord (et ferme le jeu) pour le déplacer sur un autre skin.', parent=self)
+            return
+        m = self.app.mods.get(e.base)
+        if m is None:
+            messagebox.showinfo(APP_NAME, 'SkinShift ne l\'a pas encore chargé : clique sur ⟳ dans la fenêtre principale puis réessaie.', parent=self)
+            return
+        self.app.search_var.set('')
+        self.app.hero_filter = None
+        self.app.fill_mods()
+        self.app.set_mod(m)
+        self.app.show_page('move')
+
+    def leave(self):
+        """Leaving the page: the 'move a skin' list must see the mods switched on or off here."""
+        if self.changed:
+            self.changed = False
+            self.app.reload_game()
 
 
 # ---------------------------------------------------------------- explorer window
@@ -1121,7 +2245,7 @@ class Explorer(tk.Toplevel):
         self.all_mods = mods
         q = self.q_var.get().strip().lower()
         for base in sorted(mods, key=lambda b: pretty_mod_name(b).lower()):
-            if q and q not in base.lower() and q not in pretty_mod_name(base).lower():
+            if q and q not in base.lower() and q not in self.app.mod_label(base).lower():
                 continue
             info = self.app.mods.get(base)
             card = Card(lst.inner, on_click=lambda c, b=base: self.open_mod(b))
@@ -1132,12 +2256,12 @@ class Explorer(tk.Toplevel):
             else:
                 fs = mods[base]
                 big = 'utoc' not in fs
-                pic = self.app.img.get(None, 38, 10, ''.join(w[0] for w in pretty_mod_name(base).split()[:2]) or '?')
+                pic = self.app.img.get(None, 38, 10, ''.join(w[0] for w in self.app.mod_label(base).split()[:2]) or '?')
                 sub = 'ancien format .pak' if big else 'mod'
             tk.Label(card, image=pic, bg=CARD).pack(side='left', padx=8, pady=6)
             t = tk.Frame(card, bg=CARD)
             t.pack(side='left', fill='x', expand=True)
-            tk.Label(t, text=pretty_mod_name(base), bg=CARD, fg=TEXT, font=(FONT_D, 10, 'bold'), anchor='w').pack(fill='x')
+            tk.Label(t, text=self.app.mod_label(base), bg=CARD, fg=TEXT, font=(FONT_D, 10, 'bold'), anchor='w').pack(fill='x')
             size = sum(os.path.getsize(f) for f in mods[base].values()) / 1e6
             tk.Label(t, text=f'{sub} · {size:.1f} Mo', bg=CARD, fg=MUTED, font=(FONT, 8), anchor='w').pack(fill='x')
             card.finish()
@@ -1153,7 +2277,7 @@ class Explorer(tk.Toplevel):
         self.base = base
         for b, c in self.rows.items():
             c.set_selected(b == base)
-        self.title_lbl.configure(text=pretty_mod_name(base))
+        self.title_lbl.configure(text=self.app.mod_label(base))
         self.gen += 1
         self.clear_page()
         for w in self.tabs.winfo_children():
