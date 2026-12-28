@@ -138,6 +138,9 @@ class ModInfo:
     other_paths: list               # every other package path
     hero: str = ''
     skin: str = ''
+    extra: list = field(default_factory=list)   # file dicts of other mods its meshes take packages from
+    legacy_pak: str = ''            # classic .pak mod: its assets are already in legacy form, read straight from it
+    oodle: str = ''
 
 
 def mod_files(utoc: str) -> dict:
@@ -497,6 +500,47 @@ class Result:
     warnings: list = field(default_factory=list)
 
 
+def _same_refs(mod: ModInfo, ia, ib, strip) -> bool:
+    """Imports of the packed mesh read back the same. For a classic .pak mod two differences are expected: the
+    zen format keeps no class names (the game's real class is read back), and packages that only exist in the
+    mod's own .pak or in the Patch containers cannot be resolved here (the game has them all). So: the same
+    imports, each read back either under its own name or as unresolved."""
+    if not mod.legacy_pak:
+        return strip(ia) == strip(ib)
+    unk = ('/Engine/UnknownPackage', 'UnknownExport')
+    names_a = {e['name'] for e in ia}
+    names_b = {e['name'] for e in ib}
+    missing = names_a - names_b                       # unresolved ones are read back merged into one placeholder
+    return (all(e['name'] in unk or e['name'] in names_a for e in ib)
+            and (not missing or '/Engine/UnknownPackage' in names_b))
+
+
+def _legacy_extract(mod: ModInfo, meshes: list, dest: str, log) -> set:
+    """Write the meshes of a classic .pak mod (already cooked in legacy form) to dest; returns those with a .ubulk."""
+    import mr_pak
+    pk = mr_pak.Pak(mod.legacy_pak, mod.oodle)
+    bulk = set()
+    try:
+        have = {p.replace('\\', '/').lstrip('/').replace('../../../', ''): p for p in pk.entries}
+        for m in meshes:
+            stem = m.path[:-len('.uasset')]
+            for ext in ('.uasset', '.uexp', '.ubulk'):
+                src = have.get(stem + ext)
+                if src is None:
+                    if ext == '.ubulk':
+                        continue
+                    raise RetargetError(f'{m.name}{ext} absent du .pak')
+                f = os.path.join(dest, stem + ext)
+                os.makedirs(os.path.dirname(f), exist_ok=True)
+                open(f, 'wb').write(pk.read(src))
+                if ext == '.ubulk':
+                    bulk.add(stem + ext)
+    finally:
+        pk.close()
+    log(f'  {len(meshes)} modèle(s) lu(s) directement dans le .pak (ancien format)')
+    return bulk
+
+
 def _hardlink_game(paks: str, dest: str, log):
     os.makedirs(dest, exist_ok=True)
     n = 0
@@ -533,8 +577,20 @@ def run(retoc: Retoc, paks: str, mod: ModInfo, pairs: list[tuple[Mesh, Mesh]], i
         log('1/6  Préparation (jeu + mod)…')
         inp = os.path.join(work, 'in'); _hardlink_game(paks, inp, log)
         modonly = os.path.join(work, 'modonly'); os.makedirs(modonly)
-        for p in mod.files.values():
+        for p in ([] if mod.legacy_pak else mod.files.values()):
             shutil.copy2(p, inp); shutil.copy2(p, modonly)
+        plain = None
+        if mod.extra:            # mods it takes materials from: without them those references would be lost
+            plain = os.path.join(work, 'plain'); _hardlink_game(paks, plain, lambda *a: None)
+            for p in mod.files.values():
+                os.link(os.path.join(inp, os.path.basename(p)), os.path.join(plain, os.path.basename(p)))
+            for x in mod.extra:
+                for p in x.values():
+                    q = '!!!0_' + os.path.basename(p)     # sorts first: the mod's own files win over it
+                    if q.endswith('.bak_repak'):
+                        q = q[:-len('.bak_repak')] + '.pak'
+                    shutil.copy2(p, os.path.join(inp, q))
+                log(f'  + {os.path.splitext(os.path.basename(x["utoc"]))[0]} (fournit des matériaux à ce mod)')
         for g in ('global.utoc', 'global.ucas'):
             shutil.copy2(os.path.join(paks, g), modonly)
 
@@ -544,22 +600,33 @@ def run(retoc: Retoc, paks: str, mod: ModInfo, pairs: list[tuple[Mesh, Mesh]], i
         for s, t in pairs:
             filters += ['--filter', s.path]
         leg = os.path.join(work, 'legacy'); legm = os.path.join(work, 'legacy_modonly')
-        retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION, *filters, inp, leg)
-        try:
-            retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION, *filters, modonly, legm)
-        except RetargetError:
-            # some meshes reference game packages and cannot be converted without the game (retoc panics):
-            # check against the vanilla version instead
-            log('  (contrôle « mod seul » impossible pour ce mod : comparaison avec la version du jeu à la place)')
-            legm = None
-            gameonly = os.path.join(work, 'gameonly'); _hardlink_game(paks, gameonly, lambda *a: None)
-            legg = os.path.join(work, 'legacy_game')
+        if mod.legacy_pak:
+            legm = legg = None
+            mod_bulk = _legacy_extract(mod, [s for s, _ in pairs], leg, log)
+        else:
+            retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION, *filters, inp, leg)
+            if plain:                # the mod's own 3D model must still be the one extracted, not the other mod's
+                legp = os.path.join(work, 'legacy_plain')
+                retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION, *filters, plain, legp)
+                for s, _ in pairs:
+                    a_, b_ = (os.path.join(d, s.path[:-7] + '.uexp') for d in (leg, legp))
+                    if os.path.exists(b_) and open(a_, 'rb').read() != open(b_, 'rb').read():
+                        raise RetargetError(f'{s.name} : le modèle extrait est celui d\'un autre mod')
             try:
-                retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION, *filters, gameonly, legg)
+                retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION, *filters, modonly, legm)
             except RetargetError:
-                legg = None
-        mod_bulk = {l.split('../../../', 1)[1].strip() for l in retoc.run('list', '--path', mod.files['utoc']).splitlines()
-                    if 'BulkData' in l and '../../../' in l}
+                # some meshes reference game packages and cannot be converted without the game (retoc panics):
+                # check against the vanilla version instead
+                log('  (contrôle « mod seul » impossible pour ce mod : comparaison avec la version du jeu à la place)')
+                legm = None
+                gameonly = os.path.join(work, 'gameonly'); _hardlink_game(paks, gameonly, lambda *a: None)
+                legg = os.path.join(work, 'legacy_game')
+                try:
+                    retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION, *filters, gameonly, legg)
+                except RetargetError:
+                    legg = None
+            mod_bulk = {l.split('../../../', 1)[1].strip() for l in retoc.run('list', '--path', mod.files['utoc']).splitlines()
+                        if 'BulkData' in l and '../../../' in l}
         tfilters = []
         for s, t in pairs:
             tfilters += ['--filter', t.path]
@@ -646,7 +713,7 @@ def run(retoc: Retoc, paks: str, mod: ModInfo, pairs: list[tuple[Mesh, Mesh]], i
         pack = os.path.join(work, 'pack'); os.makedirs(pack)
         utoc = os.path.join(pack, name + '.utoc')
         retoc.run('to-zen', '--version', UE_VERSION, outl, utoc)
-        std = mod.files['pak'] if sha256(mod.files['pak']) == STANDARD_PAK_SHA256 else STANDARD_PAK
+        std = mod.files['pak'] if not mod.legacy_pak and sha256(mod.files['pak']) == STANDARD_PAK_SHA256 else STANDARD_PAK
         shutil.copyfile(std, os.path.join(pack, name + '.pak'))
         log('  .pak remplacé par le .pak standard chiffré.')
 
@@ -655,8 +722,12 @@ def run(retoc: Retoc, paks: str, mod: ModInfo, pairs: list[tuple[Mesh, Mesh]], i
         if 'verified' not in retoc.run('verify', utoc):
             raise RetargetError('retoc verify a échoué')
         ver = os.path.join(work, 'verify_in'); _hardlink_game(paks, ver, lambda *_: None)
-        for p in list(mod.files.values()) + [os.path.join(pack, name + e) for e in ('.utoc', '.ucas')]:
+        for p in ([] if mod.legacy_pak else list(mod.files.values())) + [os.path.join(pack, name + e) for e in ('.utoc', '.ucas')]:
             shutil.copy2(p, ver)
+        for x in mod.extra:      # same inputs as the extraction, so the references read back the same
+            for p in x.values():
+                q = '!!!0_' + os.path.basename(p)
+                shutil.copy2(p, os.path.join(ver, q[:-len('.bak_repak')] + '.pak' if q.endswith('.bak_repak') else q))
         vleg = os.path.join(work, 'verify')
         retoc.run('to-legacy', '--no-shaders', '--version', UE_VERSION, *tfilters, ver, vleg)
         strip = lambda imps: sorted((e['class_pkg'], e['cls'], e['name']) for e in imps)
@@ -664,8 +735,12 @@ def run(retoc: Retoc, paks: str, mod: ModInfo, pairs: list[tuple[Mesh, Mesh]], i
             a = os.path.join(outl, t.path[:-7]); b = os.path.join(vleg, t.path[:-7])
             if open(a + '.uexp', 'rb').read() != open(b + '.uexp', 'rb').read():
                 raise RetargetError(f'{t.name} : données différentes après recompression')
-            if strip(Asset(open(a + '.uasset', 'rb').read()).imports()) != strip(Asset(open(b + '.uasset', 'rb').read()).imports()):
-                raise RetargetError(f'{t.name} : références différentes après recompression')
+            if not _same_refs(mod, Asset(open(a + '.uasset', 'rb').read()).imports(),
+                              Asset(open(b + '.uasset', 'rb').read()).imports(), strip):
+                ia = strip(Asset(open(a + '.uasset', 'rb').read()).imports())
+                ib = strip(Asset(open(b + '.uasset', 'rb').read()).imports())
+                diff = [x for x in ia if x not in ib][:4] + [('→',) + x for x in ib if x not in ia][:4]
+                raise RetargetError(f'{t.name} : références différentes après recompression {diff}')
             log(f'  {t.name} : identique à l\'original, références OK')
         if bp_done:
             vbp = os.path.join(work, 'verify_bp')

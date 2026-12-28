@@ -1001,6 +1001,10 @@ class App(tk.Tk):
 
         def done(res):
             self.game, found, self.incomplete = res
+            mr_manage.GAME_PATHS = self.game.path_set if self.game else set()
+            if self.manager is not None and self.manager.entries:
+                mr_manage.find_conflicts(self.manager.entries)
+                self.manager.fill()
             if rebuild_assets:
                 self.img.cache.clear()
             keep = self.mod.base if self.mod else None
@@ -2103,7 +2107,8 @@ class ModsManager(tk.Frame):
                 res = (None, 'le jeu est ouvert')
             else:
                 try:
-                    res = (mr_manage.move_to_owned(app.retoc, app.paks_var.get(), app.game, o.wear, owned, log=app.write), None)
+                    res = (mr_manage.move_to_owned(app.retoc, app.paks_var.get(), app.game, o.wear, owned, log=app.write,
+                                                   entries=self.entries), None)
                 except Exception as ex:
                     res = (None, str(ex))
 
