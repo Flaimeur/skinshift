@@ -34,6 +34,12 @@ of the same hero, for example the default skin, and creates a new small mod for 
   - **All files** view: every mod in `~mods` with what it replaces, size, clashes and an on/off switch (renames the
     `.pak` to `.bak_repak`, the same method repak-x uses: nothing is deleted).
   - Warns when the game is running, because it locks the files. **Launch game** starts Marvel Rivals through Steam.
+  - **Import**: drop in `.zip` / `.7z` / `.rar` archives (via 7-Zip), folders or `.pak` / `.utoc` / `.ucas` files. Mods
+    are installed switched off, already installed ones are skipped, and screenshots shipped in the archive become the
+    outfit's pictures.
+  - **Packs**: save the mods that are switched on as a named pack and switch back to it in one click.
+  - **Tags** (NSFW or your own) shown on cards, with a tag filter and options to hide or blur NSFW pictures.
+  - Only one SkinShift window runs at a time; opening it again brings the existing window to the front.
 
 ## Requirements
 - Windows, Python 3.12+ with tkinter, and Pillow (`pip install pillow`).

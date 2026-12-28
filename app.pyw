@@ -141,14 +141,29 @@ class Scrollable(tk.Frame):
         self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
 
     def commit(self, y=0.0):
+        """Show the new content in one go: Windows stops painting the list while it is swapped and laid out,
+        so no half-drawn page or jump is ever visible."""
         old = getattr(self, '_old', None)
-        self.canvas.itemconfigure(self.win, window=self.inner)
-        self._old = None
-        if old is not None and old is not self.inner:
-            old.destroy()
-        self.inner.update_idletasks()
-        self.canvas.configure(scrollregion=self.canvas.bbox('all'))
-        self.canvas.yview_moveto(y)
+        hwnd = self.canvas.winfo_id()
+        frozen = False
+        try:
+            ctypes.windll.user32.SendMessageW(hwnd, 0x000B, 0, 0)        # WM_SETREDRAW off
+            frozen = True
+        except Exception:
+            pass
+        try:
+            self.canvas.itemconfigure(self.win, window=self.inner)
+            self._old = None
+            if old is not None and old is not self.inner:
+                old.destroy()
+            self.inner.update_idletasks()
+            self.canvas.configure(scrollregion=self.canvas.bbox('all'))
+            self.canvas.yview_moveto(y)
+            self.canvas.update_idletasks()
+        finally:
+            if frozen:
+                ctypes.windll.user32.SendMessageW(hwnd, 0x000B, 1, 0)    # WM_SETREDRAW on
+                ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0400)
 
 
 class Card(tk.Frame):
@@ -512,6 +527,9 @@ class App(tk.Tk):
                 self.manager.scan()
         else:
             self.page_move.pack(fill='both', expand=True)
+            if getattr(self, 'mods_dirty', False):
+                self.mods_dirty = False
+                self.reload_game(mods_only=True)
         self.settings['page'] = key            # saved with the other settings
 
     def ensure_manager(self):
@@ -730,7 +748,7 @@ class App(tk.Tk):
     def oodle_dll(self):
         return os.path.join(os.path.dirname(self.retoc.exe), 'oo2core_9_win64.dll')
 
-    def reload_game(self, rebuild_assets=False):
+    def reload_game(self, rebuild_assets=False, mods_only=False):
         paks = self.paks_var.get()
         if not self.retoc or not os.path.isdir(paks):
             self.status_var.set('Dossier du jeu introuvable')
@@ -745,7 +763,7 @@ class App(tk.Tk):
                     self.assets.build(self.retoc, paks, self.oodle_dll(), self.write)
                 except Exception as e:
                     self.write(f'Portraits indisponibles : {e}')
-            game = core.GameIndex(self.retoc, paks)
+            game = self.game if (mods_only and self.game is not None) else core.GameIndex(self.retoc, paks)
             mods_dir = os.path.join(paks, '~mods')
             found = []
             if os.path.isdir(mods_dir):
@@ -759,7 +777,8 @@ class App(tk.Tk):
 
         def done(res):
             self.game, found, self.incomplete = res
-            self.img.cache.clear()
+            if rebuild_assets:
+                self.img.cache.clear()
             keep = self.mod.base if self.mod else None
             self.mods = {m.base: m for m in found}
             if self.mod and self.mod.base not in self.mods:
@@ -1148,6 +1167,7 @@ class ModsManager(tk.Frame):
         self.thumb_failed = set()
         self.show_colors = set()
         self.only_fav = False
+        self.tag_filter = None
         self.stars, self.pics, self.opt_rows = {}, {}, {}
         self._sig = None
         self.moving, self.move_failed = set(), {}
@@ -1168,9 +1188,21 @@ class ModsManager(tk.Frame):
         bar.pack(fill='x', padx=24, pady=(14, 8))
         self.chips = tk.Frame(bar, bg=BG)
         self.chips.pack(side='left')
-        Button(bar, '📁  ~mods', lambda: self.app.open_folder(self.mods_dir()), primary=False, width=96, height=32,
-               font_size=9, bg=BG).pack(side='right')
-        Button(bar, '⟳  Actualiser', lambda: self.scan(force=True), primary=False, width=112, height=32, font_size=9, bg=BG).pack(side='right', padx=8)
+        b = Button(bar, '📁', lambda: self.app.open_folder(self.mods_dir()), primary=False, width=38, height=32,
+                   font_size=10, bg=BG)
+        b.pack(side='right')
+        Tooltip(b, 'Ouvrir le dossier ~mods')
+        b = Button(bar, '⟳', lambda: self.scan(force=True), primary=False, width=38, height=32, font_size=11, bg=BG)
+        b.pack(side='right', padx=(8, 6))
+        Tooltip(b, 'Relire tes mods')
+        b = Button(bar, '📦  Packs', None, primary=False, width=100, height=32, font_size=9, bg=BG)
+        b.command = lambda b=b: self.packs_menu(b)
+        b.pack(side='right', padx=(6, 0))
+        Tooltip(b, 'Packs de mods : enregistre les mods actifs et remets-les d\'un clic')
+        b = Button(bar, '＋  Importer', None, primary=False, width=120, height=32, font_size=9, bg=BG)
+        b.command = lambda b=b: self.import_menu(b)
+        b.pack(side='right', padx=(6, 0))
+        Tooltip(b, 'Ajouter des mods : archives .zip / .7z / .rar, dossiers ou fichiers .pak / .utoc / .ucas')
         sb = tk.Frame(bar, bg=CARD, highlightthickness=1, highlightbackground=LINE)
         sb.pack(side='right', padx=8)
         tk.Label(sb, text='⌕', bg=CARD, fg=MUTED, font=(FONT, 12)).pack(side='left', padx=(8, 4))
@@ -1211,6 +1243,7 @@ class ModsManager(tk.Frame):
                            fg=BG if self.only_fav else (GOLD if n else MUTED), font=(FONT, 9, 'bold'), padx=12, pady=5, cursor='hand2')
             lbl.pack(side='left')
             lbl.bind('<Button-1>', lambda e: self._toggle_only_fav())
+            self._tag_chip()
             return
         tk.Frame(self.chips, bg=LINE, width=2, height=24).pack(side='left', padx=(6, 12))
         es = list(self.entries.values())
@@ -1224,6 +1257,7 @@ class ModsManager(tk.Frame):
                            font=(FONT, 9, 'bold'), padx=12, pady=5, cursor='hand2')
             lbl.pack(side='left', padx=(0, 6))
             lbl.bind('<Button-1>', lambda e, k=key: self.set_filter(k))
+        self._tag_chip()
 
     # ------------------------------------------------------------ outfits view (visual)
     def _search_later(self):
@@ -1264,10 +1298,11 @@ class ModsManager(tk.Frame):
         for hero in heroes:
             favs = self.favs()
             lst = [o for o in outs.get(hero, [])
-                   if (not q or q in (self.outfit_name(o) + ' ' + self.app.hero_name(hero)).lower())
-                   and (not self.only_fav or o.key in favs)]
+                   if (not q or q in (self.outfit_name(o) + ' ' + self.app.hero_name(hero) + ' '
+                                      + ' '.join(self.tags_of(o.key))).lower())
+                   and (not self.only_fav or o.key in favs) and self._tag_ok(o.key)]
             lst.sort(key=lambda o: o.key not in favs)          # favourites first (stable: original order kept)
-            if self.only_fav and not lst:
+            if (self.only_fav or self.tag_filter) and not lst:
                 continue
             ex = [a for a in extras.get(hero, []) if not q or q in (self.app.mod_label(a.base) + ' ' + self.app.hero_name(hero)).lower()]
             if not lst and not ex:
@@ -1323,7 +1358,8 @@ class ModsManager(tk.Frame):
         gallery = self.gallery(o)
         i = self.pic_idx.get(o.key, 0) % len(gallery) if gallery else 0
         path = gallery[i] if gallery else None
-        photo = self._picture(path, w, h, waiting=base is not None and path is None and base not in self.thumb_failed)
+        blur = self.blurred(o.key)
+        photo = self._picture(path, w, h, waiting=base is not None and path is None and base not in self.thumb_failed, blur=blur)
         holder = tk.Frame(card, bg='#14161d')
         holder.pack(fill='x')
         pic = tk.Label(holder, image=photo, bg='#14161d')
@@ -1344,7 +1380,7 @@ class ModsManager(tk.Frame):
                     return
                 k = (self.pic_idx.get(o.key, 0) + d) % len(g)
                 self.pic_idx[o.key] = k
-                ph = self._picture(g[k], w, h)
+                ph = self._picture(g[k], w, h, blur=self.blurred(o.key))
                 pic.configure(image=ph)
                 pic.image = ph
                 count.configure(text=f'{k + 1} / {len(g)}')
@@ -1376,6 +1412,8 @@ class ModsManager(tk.Frame):
             Pill(pills, 'PORTÉE', '#06210f', OK).pack(side='left', padx=(0, 4))
         if o.main is not None:
             Pill(pills, 'DÉPLACÉ PAR SKINSHIFT', '#1a1200', GOLD).pack(side='left', padx=(0, 4))
+        for tg in self.tags_of(o.key):
+            Pill(pills, tg.upper(), *self.tag_colors(tg)).pack(side='left', padx=(0, 4))
         if pills.winfo_children():
             pills.pack(anchor='w', pady=(3, 0))
         if o.locked:
@@ -1453,14 +1491,17 @@ class ModsManager(tk.Frame):
         for a in items:
             self._option_row(inner, a, items, self.app.mod_label(a.base))
 
-    def _picture(self, path, w, h, waiting=False):
-        key = ('outfit', path, os.path.getmtime(path) if path and os.path.exists(path) else 0, w, h, waiting)
+    def _picture(self, path, w, h, waiting=False, blur=False):
+        key = ('outfit', path, os.path.getmtime(path) if path and os.path.exists(path) else 0, w, h, waiting, blur)
         if key in self.app.img.cache:
             return self.app.img.cache[key]
         im = Image.new('RGB', (w, h), '#14161d')
         if path and os.path.exists(path):
             src = Image.open(path).convert('RGB')
             src.thumbnail((w, h), Image.LANCZOS)
+            if blur:
+                from PIL import ImageFilter
+                src = src.filter(ImageFilter.GaussianBlur(max(8, src.width // 18)))
             im.paste(src, ((w - src.width) // 2, (h - src.height) // 2))
         d = ImageDraw.Draw(im)
         if waiting:
@@ -1656,6 +1697,253 @@ class ModsManager(tk.Frame):
             app.ui(done)
         threading.Thread(target=worker, daemon=True).start()
 
+    # ------------------------------------------------------------ tags
+    PRESET_TAGS = ('NSFW', 'Favori du moment', 'Physique', 'Recolor', 'Cosplay', 'À tester')
+
+    @staticmethod
+    def _tkey(key):
+        return key[4:] if key.startswith('mod:') else key
+
+    def tags_of(self, key):
+        return self.app.settings.get('tags', {}).get(self._tkey(key), [])
+
+    def all_tags(self):
+        used = {tg for lst in self.app.settings.get('tags', {}).values() for tg in lst}
+        return sorted(used | {'NSFW'}, key=lambda x: (x != 'NSFW', x.lower()))
+
+    @staticmethod
+    def tag_colors(tg):
+        if tg.upper() == 'NSFW':
+            return 'white', '#8f1d2c'
+        palette = [('#d6e4ff', '#22304f'), ('#ffe3c2', '#4a3418'), ('#d8f5e3', '#1b3d2a'), ('#f0dcff', '#3b2450'),
+                   ('#ffd6e7', '#4d1f33'), ('#d9f3f7', '#183d44')]
+        return palette[sum(map(ord, tg.lower())) % len(palette)]
+
+    def blurred(self, key):
+        return self.app.settings.get('blur_nsfw', False) and 'NSFW' in [x.upper() for x in self.tags_of(key)]
+
+    def _tag_ok(self, key):
+        tags = [x.upper() for x in self.tags_of(key)]
+        if self.app.settings.get('hide_nsfw', False) and 'NSFW' in tags:
+            return False
+        return not self.tag_filter or self.tag_filter.upper() in tags
+
+    def _tag_chip(self):
+        on = bool(self.tag_filter)
+        txt = f'🏷  {self.tag_filter}' if on else '🏷  Tags'
+        if self.app.settings.get('hide_nsfw') and not on:
+            txt += '  ·  NSFW masqué'
+        lbl = tk.Label(self.chips, text=txt + '  ▾', bg=ACCENT if on else CARD, fg='white' if on else MUTED,
+                       font=(FONT, 9, 'bold'), padx=12, pady=5, cursor='hand2')
+        lbl.pack(side='left', padx=(6, 0))
+        lbl.bind('<Button-1>', lambda e: self._tag_filter_menu(lbl))
+
+    def _tag_filter_menu(self, w):
+        m = tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0, font=(FONT, 10))
+        m.add_command(label=('● ' if not self.tag_filter else '   ') + 'Tous les tags', command=lambda: self._set_tag_filter(None))
+        for tg in self.all_tags():
+            m.add_command(label=('● ' if self.tag_filter == tg else '   ') + tg, command=lambda tg=tg: self._set_tag_filter(tg))
+        m.add_separator()
+        s = self.app.settings
+        m.add_command(label=('☑' if s.get('hide_nsfw') else '☐') + '  Masquer ce qui est NSFW',
+                      command=lambda: self._toggle_setting('hide_nsfw'))
+        m.add_command(label=('☑' if s.get('blur_nsfw') else '☐') + '  Flouter les images NSFW',
+                      command=lambda: self._toggle_setting('blur_nsfw'))
+        try:
+            m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
+        finally:
+            m.grab_release()
+
+    def _set_tag_filter(self, tg):
+        self.tag_filter = tg
+        self.fill()
+
+    def _toggle_setting(self, k):
+        self.app.settings[k] = not self.app.settings.get(k, False)
+        self.app.save_settings()
+        self.fill()
+
+    def tags_dialog(self, key):
+        app = self.app
+        tk_key = self._tkey(key)
+        sel = list(self.tags_of(key))
+        w = tk.Toplevel(self)
+        w.title(f'{APP_NAME} — tags')
+        w.configure(bg=BG)
+        w.transient(self.winfo_toplevel())
+        w.after(10, lambda: App._dark_titlebar(w))
+        tk.Label(w, text='TAGS', bg=BG, fg=TEXT, font=(FONT_TITLE, 14)).pack(anchor='w', padx=20, pady=(16, 2))
+        tk.Label(w, text='Clique pour ajouter ou retirer un tag. Les tags servent à filtrer (bouton 🏷 Tags).',
+                 bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor='w', padx=20)
+        box = tk.Frame(w, bg=BG)
+        box.pack(fill='x', padx=20, pady=12)
+
+        def draw():
+            for c in box.winfo_children():
+                c.destroy()
+            names = list(dict.fromkeys(list(self.PRESET_TAGS) + self.all_tags() + sel))
+            for i, tg in enumerate(names):
+                on = tg in sel
+                fg, bg = self.tag_colors(tg) if on else (MUTED, CARD)
+                l = tk.Label(box, text=('✓ ' if on else '+ ') + tg, bg=bg, fg=fg, font=(FONT, 9, 'bold'), padx=10, pady=5,
+                             cursor='hand2')
+                l.grid(row=i // 4, column=i % 4, padx=3, pady=3, sticky='w')
+                l.bind('<Button-1>', lambda e, tg=tg: (sel.remove(tg) if tg in sel else sel.append(tg), draw()))
+        draw()
+        row = tk.Frame(w, bg=BG)
+        row.pack(fill='x', padx=20)
+        var = tk.StringVar()
+        ent = tk.Entry(row, textvariable=var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat', font=(FONT, 10))
+        ent.pack(side='left', fill='x', expand=True, ipady=6)
+
+        def add(e=None):
+            tg = var.get().strip()
+            if tg and tg not in sel:
+                sel.append(tg)
+            var.set('')
+            draw()
+        ent.bind('<Return>', add)
+        Button(row, '＋ Nouveau tag', add, primary=False, width=130, height=34, font_size=9, bg=BG).pack(side='left', padx=(8, 0))
+
+        def save():
+            tags = app.settings.setdefault('tags', {})
+            if sel:
+                tags[tk_key] = sel
+            else:
+                tags.pop(tk_key, None)
+            app.save_settings()
+            w.destroy()
+            self.fill()
+        bar = tk.Frame(w, bg=BG)
+        bar.pack(fill='x', padx=20, pady=16)
+        Button(bar, 'Enregistrer', save, width=150, height=38, font_size=10, bg=BG).pack(side='right')
+        Button(bar, 'Annuler', w.destroy, primary=False, width=110, height=38, font_size=10, bg=BG).pack(side='right', padx=8)
+        ent.focus_set()
+
+    # ------------------------------------------------------------ mod packs
+    def packs(self):
+        return self.app.settings.setdefault('packs', {})
+
+    def packs_menu(self, w):
+        m = tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0, font=(FONT, 10))
+        n_on = sum(e.enabled and e.complete for e in self.entries.values())
+        m.add_command(label=f'💾  Enregistrer les {n_on} mods actifs comme pack…', command=self.save_pack)
+        packs = self.packs()
+        if packs:
+            m.add_separator()
+        for name in sorted(packs, key=str.lower):
+            have = [b for b in packs[name] if b in self.entries]
+            sub = tk.Menu(m, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0, font=(FONT, 10))
+            sub.add_command(label='▶  Activer ce pack (et désactiver le reste)', command=lambda n=name: self.apply_pack(n))
+            sub.add_command(label='✎  Renommer…', command=lambda n=name: self.rename_pack(n))
+            sub.add_command(label='💾  Remplacer par les mods actifs', command=lambda n=name: self.save_pack(n))
+            sub.add_command(label='🗑  Supprimer le pack', command=lambda n=name: self.delete_pack(n))
+            miss = len(packs[name]) - len(have)
+            m.add_cascade(label=f'📦  {name}   ({len(have)} mods' + (f', {miss} manquant(s)' if miss else '') + ')', menu=sub)
+        try:
+            m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
+        finally:
+            m.grab_release()
+
+    def save_pack(self, name=None):
+        if name is None:
+            name = simpledialog.askstring(APP_NAME, 'Nom du pack (par ex. « Soirée Jubilee ») :', parent=self)
+            if not name or not name.strip():
+                return
+            name = name.strip()
+            if name in self.packs() and not messagebox.askyesno(APP_NAME, f'Le pack « {name} » existe déjà. Le remplacer ?', parent=self):
+                return
+        self.packs()[name] = sorted(e.base for e in self.entries.values() if e.enabled and e.complete)
+        self.app.save_settings()
+        self.app.status_var.set(f'Pack « {name} » enregistré ({len(self.packs()[name])} mods)')
+
+    def apply_pack(self, name):
+        want = set(self.packs().get(name, []))
+        missing = [b for b in want if b not in self.entries]
+
+        def go():
+            for e in self.entries.values():
+                if e.complete and e.enabled != (e.base in want):
+                    mr_manage.set_enabled(e, e.base in want)
+            return True
+        if not self._guard(go):
+            mr_manage.find_conflicts(self.entries)
+            return self.fill()
+        mr_manage.find_conflicts(self.entries)
+        self.fill()
+        msg = f'Pack « {name} » activé.'
+        if missing:
+            msg += f' {len(missing)} mod(s) du pack ne sont plus dans ~mods.'
+        self.app.status_var.set(msg)
+
+    def rename_pack(self, name):
+        new = simpledialog.askstring(APP_NAME, 'Nouveau nom du pack :', initialvalue=name, parent=self)
+        if new and new.strip() and new.strip() != name:
+            self.packs()[new.strip()] = self.packs().pop(name)
+            self.app.save_settings()
+
+    def delete_pack(self, name):
+        if messagebox.askyesno(APP_NAME, f'Supprimer le pack « {name} » ? (tes mods ne sont pas touchés)', parent=self):
+            self.packs().pop(name, None)
+            self.app.save_settings()
+
+    # ------------------------------------------------------------ import
+    def import_menu(self, w):
+        m = tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0, font=(FONT, 10))
+        m.add_command(label='📦  Archives ou fichiers de mod…  (.zip .7z .rar .pak .utoc)', command=self.import_files)
+        m.add_command(label='📁  Un dossier…', command=self.import_folder)
+        try:
+            m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
+        finally:
+            m.grab_release()
+
+    def import_files(self):
+        fs = filedialog.askopenfilenames(parent=self, title='Mods à importer (plusieurs possibles)',
+                                         filetypes=[('Mods et archives', '*.zip *.7z *.rar *.pak *.utoc *.ucas'), ('Tous', '*.*')])
+        if fs:
+            self.do_import(list(fs))
+
+    def import_folder(self):
+        d = filedialog.askdirectory(parent=self, title='Dossier contenant des mods')
+        if d:
+            self.do_import([d])
+
+    def do_import(self, paths):
+        app = self.app
+        app.status_var.set('Import des mods…')
+        app.prog.configure(mode='indeterminate')
+        app.prog.start(10)
+
+        def worker():
+            try:
+                res = (mr_manage.import_mods(paths, self.mods_dir(), add_picture=mr_thumbs.add_user_picture), None)
+            except Exception as ex:
+                res = (None, str(ex))
+
+            def done():
+                app.prog.stop()
+                app.prog.configure(mode='determinate', value=0)
+                r, err = res
+                if err:
+                    app.status_var.set('Import impossible')
+                    messagebox.showerror(APP_NAME, f'Import impossible :\n{err}', parent=self)
+                    return
+                installed, skipped, problems = r
+                msg = f'{len(installed)} mod(s) importé(s), désactivés : choisis-les avec « Porter ».'
+                if skipped:
+                    msg += f'\n{len(skipped)} déjà installé(s).'
+                if not installed and not skipped and not problems:
+                    msg = 'Aucun mod trouvé (il faut des fichiers .pak / .utoc / .ucas).'
+                if problems:
+                    msg += '\n\nProblèmes :\n' + '\n'.join(problems[:8])
+                app.status_var.set(msg.split('\n')[0])
+                if installed:
+                    self.changed = True
+                    self.scan(force=True)
+                messagebox.showinfo(APP_NAME, msg, parent=self)
+            app.ui(done)
+        threading.Thread(target=worker, daemon=True).start()
+
     # ------------------------------------------------------------ your own names, pictures, favourites
     @staticmethod
     def pic_key(o):
@@ -1776,6 +2064,7 @@ class ModsManager(tk.Frame):
         m.add_command(label='☆  Retirer des favoris' if fav else '★  Ajouter aux favoris', command=lambda: self.toggle_fav(o))
         e = getattr(o, 'entry', None)
         m.add_command(label='✎  Renommer…', command=lambda: self.rename(e) if e else self.rename_outfit(o))
+        m.add_command(label='🏷  Tags…', command=lambda: self.tags_dialog(o.key))
         m.add_separator()
         m.add_command(label='🖼  Ajouter des images…', command=lambda: self.pick_picture(o))
         m.add_command(label='📋  Coller l\'image copiée (capture)', command=lambda: self.paste_picture(o))
@@ -1908,6 +2197,8 @@ class ModsManager(tk.Frame):
             return False
         if self.filter == 'fav' and self.mod_ref(e).key not in self.favs():
             return False
+        if not self._tag_ok(e.base):
+            return False
         q = self.q_var.get().strip().lower()
         if q:
             hay = ' '.join([e.base, self.app.mod_label(e.base), self.app.hero_name(e.hero) if e.hero else '']
@@ -1916,6 +2207,14 @@ class ModsManager(tk.Frame):
         return True
 
     def fill(self):
+        """Redraw the page once, even if several actions ask for it at the same moment."""
+        if getattr(self, '_fill_pending', False):
+            return
+        self._fill_pending = True
+        self.after_idle(self._fill_now)
+
+    def _fill_now(self):
+        self._fill_pending = False
         if not self.winfo_exists():
             return
         if self.view == 'outfits':
@@ -2019,6 +2318,8 @@ class ModsManager(tk.Frame):
         star.bind('<Button-1>', lambda ev: self.toggle_fav(ref))
         self.stars.setdefault(ref.key, []).append(star)
         tk.Label(row, text=label, bg=CARD, fg=TEXT if e.enabled else MUTED, font=(FONT_D, 11, 'bold'), anchor='w').pack(side='left')
+        for tg in self.tags_of(e.base):
+            Pill(row, tg.upper(), *self.tag_colors(tg)).pack(side='left', padx=(6, 0))
         pen = tk.Label(row, text='✎', bg=CARD, fg=FAINT, font=(FONT, 10), cursor='hand2')
         pen.pack(side='left', padx=6)
         pen.bind('<Button-1>', lambda ev: self.rename(e))
@@ -2142,7 +2443,7 @@ class ModsManager(tk.Frame):
         """Leaving the page: the 'move a skin' list must see the mods switched on or off here."""
         if self.changed:
             self.changed = False
-            self.app.reload_game()
+            self.app.mods_dirty = True
 
 
 # ---------------------------------------------------------------- explorer window
@@ -2741,5 +3042,24 @@ class Explorer(tk.Toplevel):
             tv.selection_set('0')
 
 
+def _already_open() -> bool:
+    """Only one SkinShift at a time (two would overwrite each other's settings and rename the same files):
+    if one is already open, bring it to the front."""
+    try:
+        k = ctypes.windll.kernel32
+        _already_open.mutex = k.CreateMutexW(None, False, 'Local\\SkinShift.single-instance')
+        if k.GetLastError() != 183:          # ERROR_ALREADY_EXISTS
+            return False
+        u = ctypes.windll.user32
+        hwnd = u.FindWindowW(None, APP_NAME)
+        if hwnd:
+            u.ShowWindow(hwnd, 9)            # SW_RESTORE
+            u.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
 if __name__ == '__main__':
-    App().mainloop()
+    if not _already_open():
+        App().mainloop()

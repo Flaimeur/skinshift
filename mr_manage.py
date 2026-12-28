@@ -474,3 +474,109 @@ def move_to_owned(retoc, paks: str, game, e: Entry, targets: list[str], log=prin
         ext = os.path.splitext(f)[1]
         shutil.copy2(f, os.path.join(mods, name + ('.bak_repak' if ext == '.pak' else ext)))
     return name
+
+
+# ----------------------------------------------------------------------------------------- importing mods
+ARCHIVES = ('.zip', '.7z', '.rar')
+IMAGES = ('.png', '.jpg', '.jpeg', '.webp')
+SEVEN_ZIP = [r'C:\Program Files\7-Zip\7z.exe', r'C:\Program Files (x86)\7-Zip\7z.exe']
+
+
+def _extract(archive: str, dest: str):
+    import zipfile
+    os.makedirs(dest, exist_ok=True)
+    exe = next((p for p in SEVEN_ZIP if os.path.exists(p)), None) or shutil.which('7z')
+    if exe:
+        r = subprocess.run([exe, 'x', '-y', f'-o{dest}', archive], capture_output=True, text=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if r.returncode not in (0, 1):
+            raise core.RetargetError(f'7-Zip n\'a pas pu ouvrir {os.path.basename(archive)}')
+    elif archive.lower().endswith('.zip'):
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(dest)
+    else:
+        raise core.RetargetError(f'{os.path.basename(archive)} : installe 7-Zip pour ouvrir les .7z et .rar')
+
+
+def _collect(roots: list[str], tmp: str, depth=0):
+    """Mod file groups (base -> {ext: path}) and pictures (folder -> [images]) under roots; archives are opened."""
+    groups, pics = {}, {}
+    for root in roots:
+        if os.path.isfile(root):
+            walk = [(os.path.dirname(root), [], [os.path.basename(root)])]
+            if root.lower().endswith(('.utoc', '.ucas', '.pak', '.bak_repak')):   # take its two companions too
+                d, stem = os.path.dirname(root), os.path.splitext(os.path.basename(root))[0]
+                walk = [(d, [], [f for f in os.listdir(d) if os.path.splitext(f)[0] == stem])]
+        else:
+            walk = os.walk(root)
+        for d, _, files in walk:
+            for f in files:
+                p = os.path.join(d, f)
+                stem, ext = os.path.splitext(f)
+                ext = ext.lower()
+                if ext in ARCHIVES and depth < 2:
+                    sub = os.path.join(tmp, f'{depth}_{len(os.listdir(tmp)) if os.path.isdir(tmp) else 0}_{stem}'[:80])
+                    _extract(p, sub)
+                    g, pi = _collect([sub], tmp, depth + 1)
+                    for k, v in g.items():
+                        groups.setdefault(k, {}).update(v)
+                    for k, v in pi.items():
+                        pics.setdefault(k, []).extend(v)
+                elif ext in ('.pak', '.utoc', '.ucas', '.bak_repak'):
+                    groups.setdefault(stem, {})['.pak' if ext == '.bak_repak' else ext] = p
+                elif ext in IMAGES:
+                    pics.setdefault(d, []).append(p)
+    return groups, pics
+
+
+def import_mods(paths: list[str], mods_dir: str, add_picture=None):
+    """Install mods from archives, folders or files into ~mods, switched OFF (wear them from the outfits page).
+    Screenshots found next to a mod become its pictures through add_picture(base, image_path).
+    Returns (installed, skipped, problems)."""
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix='skinshift_import_')
+    installed, skipped, problems = [], [], []
+    try:
+        groups, pics = _collect(paths, tmp)
+        for base, fs in sorted(groups.items()):
+            if '.utoc' in fs or '.ucas' in fs:
+                if not ('.utoc' in fs and '.ucas' in fs):
+                    problems.append(f'{base} : fichier .utoc ou .ucas manquant')
+                    continue
+                pak = fs.get('.pak') or core.STANDARD_PAK
+            elif '.pak' in fs:
+                pak = fs['.pak']                       # old single-file .pak mod
+            else:
+                continue
+            dst = {e: os.path.join(mods_dir, base + e) for e in ('.pak', '.bak_repak', '.utoc', '.ucas')}
+            if '.utoc' in fs:
+                same = all(os.path.exists(dst[e]) and os.path.getsize(dst[e]) == os.path.getsize(fs[e]) for e in ('.utoc', '.ucas'))
+            else:
+                cur = dst['.pak'] if os.path.exists(dst['.pak']) else dst['.bak_repak']
+                same = os.path.exists(cur) and os.path.getsize(cur) == os.path.getsize(pak)
+            if same:
+                skipped.append(base)
+                continue
+            try:
+                for e in ('.utoc', '.ucas'):
+                    if e in fs:
+                        shutil.copyfile(fs[e], dst[e])
+                if os.path.exists(dst['.pak']):          # an older version was switched on: keep it on
+                    shutil.copyfile(pak, dst['.pak'])
+                else:
+                    shutil.copyfile(pak, dst['.bak_repak'])
+            except PermissionError:
+                problems.append(f'{base} : fichier bloqué par le jeu (ferme Marvel Rivals)')
+                continue
+            installed.append(base)
+            if add_picture:
+                src_dir = os.path.normcase(os.path.dirname(fs.get('.utoc') or fs['.pak']))
+                imgs = sorted(i for d, lst in pics.items() if os.path.normcase(d).startswith(src_dir) for i in lst)
+                for i in imgs[:4]:
+                    try:
+                        add_picture(base, i)
+                    except OSError:
+                        pass
+        return installed, skipped, problems
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
