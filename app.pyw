@@ -237,22 +237,32 @@ class Scrollable(tk.Frame):
         self.bar.pack(side='right', fill='y')
         self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
         self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.win, width=e.width))
-        self.bind_all('<MouseWheel>', self._wheel, add='+')
+        if not Scrollable._bound:                    # one wheel handler for the whole app, not one per list
+            Scrollable._bound = True
+            # on the main window: a handler registered by a widget dies with that widget
+            Scrollable._top = self._root()
+            Scrollable._top.bind_all('<MouseWheel>', Scrollable._dispatch, add='+')
 
-    def _wheel(self, e):
+    _bound = False
+
+    @staticmethod
+    def _dispatch(e):
+        """Scroll the innermost list under the pointer."""
         try:
-            w = self.winfo_containing(e.x_root, e.y_root)
-        except (KeyError, tk.TclError):          # pointer over a menu or a closed window
+            w = Scrollable._top.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError, AttributeError):    # pointer over a menu or a closed window
             return
         while w is not None:
-            if w is self:
-                if self.canvas.yview() != (0.0, 1.0):
-                    self._acc += -e.delta / 120 * 3        # 3 steps of 40 px per notch
-                    if not self._wheel_pending:           # fast spins: one move per frame
-                        self._wheel_pending = True
-                        self.after_idle(self._apply_wheel)
-                return
+            if isinstance(w, Scrollable):
+                return w._wheel(e)
             w = w.master
+
+    def _wheel(self, e):
+        if self.canvas.yview() != (0.0, 1.0):
+            self._acc += -e.delta / 120 * 3        # 3 steps of 40 px per notch
+            if not self._wheel_pending:           # fast spins: one move per frame
+                self._wheel_pending = True
+                self.after_idle(self._apply_wheel)
 
     def _apply_wheel(self):
         self._wheel_pending = False
@@ -265,17 +275,9 @@ class Scrollable(tk.Frame):
         self._frozen(lambda: self.canvas.yview(*args))
 
     def _frozen(self, move):
-        """Move the list with Windows painting paused, then show it in one go: every card is its own little
-        window, and painted one by one they tear while scrolling."""
-        hwnd = self.canvas.winfo_id()
-        u = ctypes.windll.user32
-        u.SendMessageW(hwnd, 0x000B, 0, 0)                 # WM_SETREDRAW off
-        try:
-            move()
-            self.canvas.update_idletasks()
-        finally:
-            u.SendMessageW(hwnd, 0x000B, 1, 0)
-            u.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)   # INVALIDATE|ERASE|ALLCHILDREN|UPDATENOW
+        """Move the list. (Pausing Windows painting and repainting everything cost ~40 ms per notch: a plain
+        move, with wheel notches merged into one move per frame, is smoother.)"""
+        move()
 
     def clear(self):
         for c in self.inner.winfo_children():
@@ -289,29 +291,16 @@ class Scrollable(tk.Frame):
         self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
 
     def commit(self, y=0.0):
-        """Show the new content in one go: Windows stops painting the list while it is swapped and laid out,
-        so no half-drawn page or jump is ever visible."""
+        """Swap in the content built since begin(). (No painting freeze here: pausing Windows painting while
+        child windows move leaves ghost copies of them on screen.)"""
         old = getattr(self, '_old', None)
-        hwnd = self.canvas.winfo_id()
-        frozen = False
-        try:
-            ctypes.windll.user32.SendMessageW(hwnd, 0x000B, 0, 0)        # WM_SETREDRAW off
-            frozen = True
-        except Exception:
-            pass
-        try:
-            self.canvas.itemconfigure(self.win, window=self.inner)
-            self._old = None
-            if old is not None and old is not self.inner:
-                old.destroy()
-            self.inner.update_idletasks()
-            self.canvas.configure(scrollregion=self.canvas.bbox('all'))
-            self.canvas.yview_moveto(y)
-            self.canvas.update_idletasks()
-        finally:
-            if frozen:
-                ctypes.windll.user32.SendMessageW(hwnd, 0x000B, 1, 0)    # WM_SETREDRAW on
-                ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0400)
+        self.canvas.itemconfigure(self.win, window=self.inner)
+        self._old = None
+        if old is not None and old is not self.inner:
+            old.destroy()
+        self.inner.update_idletasks()
+        self.canvas.configure(scrollregion=self.canvas.bbox('all'))
+        self.canvas.yview_moveto(y)
 
 
 class Card(tk.Frame):
@@ -1457,7 +1446,7 @@ class ModsManager(tk.Frame):
         self.list = Scrollable(self, bg=BG)
         self.list.pack(fill='both', expand=True, padx=(24, 8), pady=(0, 6))
         self.foot = tk.Label(self, text='', bg=BG, fg=FAINT, font=(FONT, 8), anchor='w', justify='left')
-        self.foot.pack(fill='x', padx=26, pady=(0, 10))
+        # (no footer: the help line under the list was not needed)
 
     def _chips(self):
         for c in self.chips.winfo_children():
@@ -1591,7 +1580,7 @@ class ModsManager(tk.Frame):
         i = self.pic_idx.get(o.key, 0) % len(gallery) if gallery else 0
         path = gallery[i] if gallery else None
         blur = self.blurred(o.key)
-        photo = self._picture(path, w, h, waiting=base is not None and path is None and base not in self.thumb_failed, blur=blur)
+        photo = self._picture(path, w, h, waiting=base is not None and path is None and base not in self.thumb_failed and not o.recolor, blur=blur)
         holder = tk.Frame(card, bg='#14161d')
         holder.pack(fill='x')
         pic = tk.Label(holder, image=photo, bg='#14161d')
@@ -1736,10 +1725,15 @@ class ModsManager(tk.Frame):
                 src = src.filter(ImageFilter.GaussianBlur(max(8, src.width // 18)))
             im.paste(src, ((w - src.width) // 2, (h - src.height) // 2))
         d = ImageDraw.Draw(im)
+        try:
+            from PIL import ImageFont
+            fnt = ImageFont.truetype(r'C:\Windows\Fonts\segoeui.ttf', max(11, int(13 * self.app.scale)))
+        except Exception:
+            fnt = None
         if waiting:
-            d.text((w / 2, h / 2), 'aperçu 3D en préparation…', fill='#8b91a3', anchor='mm')
+            d.text((w / 2, h / 2), 'Aperçu 3D en préparation…', fill='#8b91a3', anchor='mm', font=fnt)
         elif not path:
-            d.text((w / 2, h / 2), 'pas d\'aperçu', fill='#5d6273', anchor='mm')
+            d.text((w / 2, h / 2), 'Pas d\'aperçu : clic droit › Ajouter des images', fill='#5d6273', anchor='mm', font=fnt)
         photo = ImageTk.PhotoImage(im)
         self.app.img.cache[key] = photo
         return photo
@@ -2278,7 +2272,7 @@ class ModsManager(tk.Frame):
             auto = os.path.join(mr_thumbs.THUMBS, base + '.png')
             if os.path.exists(auto):
                 out.append(auto)
-        if not out and getattr(o, 'wear', 1) is None:
+        if not out and (getattr(o, 'wear', 1) is None or getattr(o, 'recolor', False)):
             sp = self.app.assets.skin_pic(o.skin)
             if sp:
                 out.append(sp)
@@ -3347,13 +3341,56 @@ def _already_open() -> bool:
         return False
 
 
+APP_ID = 'Flaimeur.SkinShift'
+
+
 def _own_taskbar_identity():
     """Windows groups a window under the program that runs it: without this SkinShift shows up as Python,
-    with Python's icon, in the taskbar."""
+    with Python's icon, in the taskbar. The taskbar takes the icon from a Start menu shortcut carrying the same
+    app id, so keep one there (and give the same id to a SkinShift shortcut on the desktop)."""
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('Flaimeur.SkinShift')
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        return
+    try:
+        _shortcuts()
     except Exception:
         pass
+
+
+def _shortcuts():
+    import pythoncom
+    from win32com.propsys import propsys, pscon
+    from win32com.shell import shell
+    exe = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
+    exe = exe if os.path.exists(exe) else sys.executable
+    script = os.path.abspath(__file__)
+    ico = os.path.join(HERE, 'assets', 'logo.ico')
+    start = os.path.join(os.environ.get('APPDATA', ''), r'Microsoft\Windows\Start Menu\Programs', 'SkinShift.lnk')
+    desk = os.path.join(os.path.expanduser('~'), 'Desktop', 'SkinShift.lnk')
+    for path, create in ((start, True), (desk, False)):
+        link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+        pf = link.QueryInterface(pythoncom.IID_IPersistFile)
+        if os.path.exists(path):
+            pf.Load(path, 2)                          # STGM_READWRITE
+            store = link.QueryInterface(propsys.IID_IPropertyStore)
+            if str(store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue() or '') == APP_ID:
+                continue
+            if script.lower() not in (link.GetArguments() or '').lower():
+                continue                                  # someone else's shortcut: leave it alone
+        elif not create:
+            continue
+        else:
+            link.SetPath(exe)
+            link.SetArguments(f'"{script}"')
+            link.SetWorkingDirectory(HERE)
+            link.SetDescription('SkinShift: mods de skins Marvel Rivals')
+            if os.path.exists(ico):
+                link.SetIconLocation(ico, 0)
+        store = link.QueryInterface(propsys.IID_IPropertyStore)
+        store.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(APP_ID, pythoncom.VT_LPWSTR))
+        store.Commit()
+        pf.Save(path, True)
 
 
 if __name__ == '__main__':
