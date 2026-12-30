@@ -1,0 +1,58 @@
+name: Release exe
+
+# Builds SkinShift-windows.zip and attaches it to the release.
+# Runs when a release is published, or by hand (Actions > Release exe > Run workflow) for an existing one.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of an existing release
+        required: true
+        default: v1.0.0
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
+
+      - name: Build
+        run: |
+          python -m pip install pyinstaller==6.22.3 pillow==13.0.0 numpy==2.6.0
+          if ($LASTEXITCODE) { exit 1 }
+          python build_exe.py
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Check that the exe starts
+        run: |
+          $p = Start-Process dist\SkinShift\SkinShift.exe -PassThru
+          Start-Sleep 20
+          $p.Refresh()
+          if ($p.HasExited) { throw "SkinShift.exe stopped, code $($p.ExitCode)" }
+          "Window: '$($p.MainWindowTitle)'"
+          if ($p.MainWindowTitle -match 'exception|error') { throw 'SkinShift.exe shows an error' }
+          Stop-Process -Id $p.Id -Force
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          Get-FileHash dist\SkinShift-windows.zip | Format-List
+          gh release upload $env:TAG dist\SkinShift-windows.zip --clobber
+          if ($LASTEXITCODE) { exit 1 }
