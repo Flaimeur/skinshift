@@ -2954,7 +2954,8 @@ class ModsManager(tk.Frame):
         for a in e.audio:
             who = self.app.hero_name(a['hero']) if a['hero'] else ''
             sk = f' · skin {self.app.skin_label(a["skin"])}' if a['skin'] else ''
-            what.append(f'{a["kind"]} de {who}{sk}' if who else f'{a["kind"]} ({a["bank"]})')
+            what.append(f'{a["kind"]} de {who}{sk}' if who else 'sons isolés' if a['bank'].isdigit()
+                        else f'{a["kind"]} ({a["bank"]})')
         line = 'Remplace : ' + ', '.join(dict.fromkeys(what))
         info = [f'{e.sounds} son(s) dans le pack' if e.sounds >= 0 else '', f'{e.size / 1e6:.1f} Mo']
         cy = ink.bottom(ink.text(mx, cy, line, (FONT, 9), TEXT if e.enabled else MUTED, width=mw)) + 2
@@ -3005,7 +3006,8 @@ class ModsManager(tk.Frame):
         favs = self.favs()
         y = 0
         for k in sorted(groups, key=gname):
-            items = sorted(groups[k], key=lambda e: (self.mod_ref(e).key not in favs, not e.enabled,
+            # skins first, then the sound packs: the two were mixed together
+            items = sorted(groups[k], key=lambda e: (e.kind == 'son', self.mod_ref(e).key not in favs, not e.enabled,
                                                      self.app.mod_label(e.base).lower()))
             y = self._draw_group_head(k, items, y + 14, W) + 4
             for e in items:
@@ -3956,6 +3958,8 @@ def _own_taskbar_identity():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     except Exception:
         return
+    if getattr(sys, 'frozen', False):        # the packaged exe has its own name and icon
+        return
     try:
         _shortcuts()
     except Exception:
@@ -4064,6 +4068,10 @@ def _shortcuts():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--thumb']:         # packaged exe, started by itself to render one picture
+        mr_thumbs.render_job()
+        sys.exit()
     _own_taskbar_identity()
     if not _already_open():
+        mr_thumbs.drop_old_renders()
         App().mainloop()

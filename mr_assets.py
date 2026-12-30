@@ -66,8 +66,8 @@ def _locres(paks: str, oodle: str, lang: str) -> dict:
         try:
             if path in p.entries:
                 found = p.read(path)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f'{os.path.basename(f)} : {path} illisible ({e})')
         finally:
             p.close()
     return _parse_locres(found) if found else {}
@@ -206,19 +206,26 @@ class Assets:
     @staticmethod
     def is_current(paks: str) -> bool:
         try:
+            names = json.load(open(os.path.join(CACHE, 'names.json'), encoding='utf-8'))
+            if not names.get('heroes'):      # an earlier build could not read the names: try again
+                return False
             return json.load(open(os.path.join(CACHE, 'stamp.json'), encoding='utf-8')).get('stamp') == game_stamp(paks)
         except Exception:
             return False
 
     def build(self, retoc, paks: str, oodle: str, log=print):
         os.makedirs(CACHE, exist_ok=True)
-        log('Lecture des noms des héros et des skins…')
-        names = build_names(paks, oodle, log)
-        json.dump(names, open(os.path.join(CACHE, 'names.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, sort_keys=True)
-        log(f'  {len(names["heroes"])} héros, {len(names["skins"])} skins.')
+        # pictures first: on a fresh install, retoc's first run is what fetches the Oodle DLL the names need
         log('Extraction des portraits…')
         n = build_pictures(retoc, paks, log)
         log(f'  {n} images.')
+        log('Lecture des noms des héros et des skins…')
+        names = build_names(paks, oodle, log)
+        if names['heroes'] or not self.heroes:     # never replace good names by an empty list
+            json.dump(names, open(os.path.join(CACHE, 'names.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1, sort_keys=True)
+        log(f'  {len(names["heroes"])} héros, {len(names["skins"])} skins.')
+        if not names['heroes']:
+            log('  ATTENTION : noms illisibles, nouvel essai au prochain lancement.')
         json.dump({'stamp': game_stamp(paks)}, open(os.path.join(CACHE, 'stamp.json'), 'w', encoding='utf-8'))
         self.load()
 

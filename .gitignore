@@ -5,3 +5,6 @@ heroes.json
 *.log
 mods_cache.json
 runtime/
+build/
+dist/
+*.spec

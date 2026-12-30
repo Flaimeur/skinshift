@@ -50,7 +50,8 @@ def audio_parts(paths) -> list[dict]:
         if not m:
             continue
         folder, bank, ext = m.groups()
-        lang = LANGS.get((folder or '').split('/')[-1].lower(), folder or '')
+        # the language is one of the folders: English(US)/x.bnk, Media/English(US)/23/x.wem…
+        lang = next((LANGS[s] for s in (folder or '').lower().split('/') if s in LANGS), '')
         v = re.match(r'(?i)bnk_(vo|sfx|bgm|amb)_?(\d{4})(\d{3})?', bank)
         kind = {'vo': 'voix', 'sfx': 'effets sonores', 'bgm': 'musique', 'amb': 'ambiance'}.get(v.group(1).lower() if v else '', 'sons')
         hero = v.group(2) if v else ''
@@ -745,6 +746,9 @@ def move_to_owned(retoc, paks: str, game, e: Entry, targets: list[str], log=prin
     if best is None:
         raise core.RetargetError('aucun de tes skins n\'a les mêmes pièces que ce mod')
     target, pairs = best
+    if len(pairs) < len(mod.meshes):
+        left = sorted({m.name for m in mod.meshes} - {s.name for s, _ in pairs})
+        log(f'  ATTENTION : pièces sans équivalent sur le skin {target}, non déplacées : {", ".join(left)}')
     r = core.run(retoc, paks, mod, pairs, install=False, log=log)
     mods = os.path.join(paks, '~mods')
     name = core.output_name(mod, target)

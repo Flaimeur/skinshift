@@ -145,6 +145,10 @@ class Pak:
         r.p += 20
         self.methods = [None] + [r.d[r.p + 32 * i:r.p + 32 * (i + 1)].split(b'\0')[0].decode() or None for i in range(5)]
         index = self._read_maybe_encrypted(index_off, index_size, self.encrypted_index)
+        self.plain = None
+        if self.version < 10:                # v5-v9: full entries in the index, no directory index
+            self._read_plain_index(index)
+            return
         r = _R(index)
         self.mount = r.fstr()
         self.num_entries = r.i32()
@@ -165,6 +169,26 @@ class Pak:
             for _ in range(fdi.u32()):
                 name = fdi.fstr(); off = fdi.i32()
                 self.entries[(self.mount + d + name).replace('../../../', '').replace('//', '/')] = off
+
+    def _read_plain_index(self, index: bytes):
+        r = _R(index)
+        self.mount = r.fstr()
+        self.plain, self.entries = {}, {}
+        for i in range(r.i32()):
+            name = r.fstr()
+            e = Entry(); e.path = (self.mount + name).replace('../../../', '').replace('//', '/')
+            e.offset, e.size, e.raw_size = r.u64(), r.u64(), r.u64()
+            e.method = r.u32(); r.p += 20
+            e.blocks = []
+            if e.method:
+                for _ in range(r.u32()):
+                    a, b = r.u64(), r.u64(); e.blocks.append((e.offset + a, b - a))      # relative to the entry
+            e.encrypted = bool(r.u8() & 1)
+            e.block_size = r.u32()
+            if not e.blocks:
+                e.blocks = [(e.offset + 8 + 8 + 8 + 4 + 20 + 1 + 4, e.size)]
+            self.plain[e.path] = e
+            self.entries[e.path] = i
 
     def _read_old(self, tail: bytes):
         self.version, index_off, index_size = struct.unpack_from('<IQQ', tail, 4)
@@ -237,7 +261,7 @@ class Pak:
     def read(self, path: str) -> bytes:
         if self.old is not None:
             return self._read_old_entry(self.old[path])
-        e = self._entry(path)
+        e = self.plain[path] if self.plain is not None else self._entry(path)
         out = bytearray()
         remaining = e.raw_size
         limit = encrypted_bytes(path) if e.encrypted else 0

@@ -77,12 +77,14 @@ class Contents:
         self.inp = None
         self.extra = os.path.join(self.dir, 'extra')
         self.tex_cache = {}
+        self.missing = set()
 
     def _rel(self, pkg):
         return 'Marvel/Content/' + pkg[len('/Game/'):] + '.uasset' if pkg and pkg.startswith('/Game/') else None
 
     def _local(self, rel):
-        for root in (os.path.join(self.dir, 'out'), self.extra):
+        # classic .pak mods are unpacked under out/pak
+        for root in (os.path.join(self.dir, 'out'), os.path.join(self.dir, 'out', 'pak'), self.extra):
             f = os.path.join(root, rel)
             if os.path.exists(f):
                 return f
@@ -110,10 +112,11 @@ class Contents:
         rel = 'Marvel/Content/' + pkg[len('/Game/'):] + '.uasset' if pkg.startswith('/Game/') else None
         if not rel:
             return None
-        for root in (os.path.join(self.dir, 'out'), self.extra):
-            f = os.path.join(root, rel)
-            if os.path.exists(f):
-                return f
+        f = self._local(rel)
+        if f:
+            return f
+        if rel in self.missing:          # one retoc run each: never ask twice
+            return None
         if not self.inp:
             self.inp = os.path.join(self.dir, 'in')
             core._hardlink_game(self.paks, self.inp, lambda *a: None)
@@ -123,9 +126,12 @@ class Contents:
             self.retoc.run('to-legacy', '--no-shaders', '--version', core.UE_VERSION, '--filter', rel[:-7] + '.',
                            self.inp, self.extra)
         except core.RetargetError:
-            return None
+            pass
         f = os.path.join(self.extra, rel)
-        return f if os.path.exists(f) else None
+        if os.path.exists(f):
+            return f
+        self.missing.add(rel)
+        return None
 
     def close(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -590,33 +596,43 @@ def mesh_uvs(d: bytes, pos_end: int, n: int):
 
 
 def mesh_sections(d: bytes, idx_off: int, m: int):
-    """[(material index, first index, triangles)] by chaining BaseIndex/NumTriangles before the index buffer."""
-    t = m // 3
-    lo = max(0, idx_off - 400_000)
+    """[(material index, first index, triangles)] by chaining BaseIndex/NumTriangles before the index buffer.
 
-    def chain(j):
+    Sections can carry a lot of data (cloth, bone maps…): the search widens until a full chain is found."""
+    import numpy as np
+    t = m // 3
+
+    def chain(j, reach):
         base, out, p = 0, [], j
         while True:
             b, n = _u32(d, p), _u32(d, p + 4)
             if b != base or not 0 < n <= t:
                 return None
-            out.append((struct.unpack_from('<H', d, p - 2)[0], b, n)); base += 3 * n
+            mat = struct.unpack_from('<H', d, p - 2)[0] if p >= 2 else 0xFFFF
+            if mat > 255:
+                return None
+            out.append((mat, b, n)); base += 3 * n
             if base == m:
                 return out
-            key = struct.pack('<I', base); q = d.find(key, p + 8, min(idx_off, p + 60000))
+            key = struct.pack('<I', base); q = d.find(key, p + 8, min(idx_off, p + reach))
             while q != -1 and not (0 < _u32(d, q + 4) <= t and base + 3 * _u32(d, q + 4) <= m):
-                q = d.find(key, q + 1, min(idx_off, p + 60000))
+                q = d.find(key, q + 1, min(idx_off, p + reach))
             if q == -1:
                 return None
             p = q
-    zero = b'\x00\x00\x00\x00'
-    j = d.find(zero, lo, idx_off)
-    while j != -1 and j < idx_off - 8:
-        if 0 < _u32(d, j + 4) <= t:
-            s = chain(j)
+    for back, reach in ((400_000, 60_000), (12_000_000, 60_000), (12_000_000, 2_000_000)):
+        lo = max(2, idx_off - back)
+        starts = []
+        for sh in range(4):
+            cnt = (idx_off - lo - sh) // 4
+            if cnt < 2:
+                continue
+            u = np.frombuffer(d, dtype='<u4', count=cnt, offset=lo + sh)
+            starts.append(np.nonzero((u[:-1] == 0) & (u[1:] > 0) & (u[1:] <= t))[0] * 4 + lo + sh)
+        for j in np.sort(np.concatenate(starts)).tolist() if starts else ():
+            s = chain(j, reach)
             if s:
                 return s
-        j = d.find(zero, j + 1, idx_off)
     return None
 
 
@@ -639,6 +655,9 @@ def mesh_slots(a: core.Asset, d: bytes):
                     path = a.import_path(imps, e['outer']) if e['outer'] < 0 else None
                 out.append((path, a.names[ni]))
         j = d.find(SLOT_SIG, j + 1, 400_000)
+    # an unnamed first entry that is no material (a physics asset…) is a misread: it would shift every slot
+    if out and out[0][1] in ('', 'None') and '/Materials/' not in (out[0][0] or ''):
+        out = out[1:]
     return out
 
 

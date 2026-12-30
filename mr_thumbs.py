@@ -12,6 +12,23 @@ import mr_core as core
 HERE = os.path.dirname(os.path.abspath(__file__))
 THUMBS = os.path.join(HERE, 'cache', 'thumbs')
 EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
+RENDER_VERSION = '2'       # raise it when the 3D rendering changes: the automatic pictures are made again
+
+
+def drop_old_renders():
+    """Forget the automatic 3D pictures made by an older renderer. The player's own pictures are never touched."""
+    mark = os.path.join(THUMBS, 'version.txt')
+    try:
+        if os.path.exists(mark) and open(mark).read().strip() == RENDER_VERSION:
+            return
+        os.makedirs(THUMBS, exist_ok=True)
+        for f in os.listdir(THUMBS):
+            if f.endswith('.png') and '.user' not in f and not f.startswith('_'):
+                os.remove(os.path.join(THUMBS, f))
+        with open(mark, 'w') as fh:
+            fh.write(RENDER_VERSION)
+    except OSError:
+        pass
 
 
 def user_pictures(base: str) -> list[str]:
@@ -112,13 +129,15 @@ def render_in_subprocess(retoc_exe: str, paks: str, oodle: str, files: dict, bas
     import json
     import subprocess
     import sys
-    exe = sys.executable
-    console = os.path.join(os.path.dirname(exe), 'python.exe')     # pythonw.exe or SkinShift.exe: use python.exe
-    if os.path.exists(console):
-        exe = console
+    if getattr(sys, 'frozen', False):            # packaged SkinShift.exe: it renders when started with --thumb
+        cmd = [sys.executable, '--thumb']
+    else:
+        exe = sys.executable
+        console = os.path.join(os.path.dirname(exe), 'python.exe')     # pythonw.exe or runtime\\SkinShift.exe
+        cmd = [console if os.path.exists(console) else exe, os.path.abspath(__file__)]
     job = json.dumps({'retoc': retoc_exe, 'paks': paks, 'oodle': oodle, 'files': files, 'base': base})
     try:
-        r = subprocess.run([exe, os.path.abspath(__file__)], input=job, capture_output=True, text=True,
+        r = subprocess.run(cmd, input=job, capture_output=True, text=True, encoding='utf-8', errors='replace',
                            timeout=timeout, cwd=HERE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
                            | getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0))
     except subprocess.TimeoutExpired:
@@ -127,9 +146,16 @@ def render_in_subprocess(retoc_exe: str, paks: str, oodle: str, files: dict, bas
     return p if p and os.path.exists(p) else None
 
 
-if __name__ == '__main__':
+def render_job():
+    """The separate process: one job (JSON) on stdin, the picture's path on stdout."""
     import json
     import sys
-    sys.path.insert(0, HERE)
+    sys.stdout.reconfigure(encoding='utf-8')
     j = json.loads(sys.stdin.read())
     print(render(core.Retoc(j['retoc']), j['paks'], j['oodle'], j['files'], j['base']) or '')
+
+
+if __name__ == '__main__':
+    import sys
+    sys.path.insert(0, HERE)
+    render_job()

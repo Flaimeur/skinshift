@@ -513,18 +513,40 @@ PATCH_SKIN_BP = False
 FAKE_FORCED_MATERIALS = True
 
 
-def skin_bp_forced(uasset: bytes, uexp: bytes, hero: str, skin: str) -> list[str]:
-    """Package paths of the materials a skin blueprint forces on the skin's mesh (soft object paths)."""
+def skin_bp_forced(uasset: bytes, uexp: bytes, hero: str, skin: str) -> list[tuple[int | None, str]]:
+    """[(material slot, package path)] a skin blueprint forces on the skin's mesh.
+
+    They sit in an array of soft object paths (20 bytes each, None/None where nothing is forced): the position in
+    the array is the slot. The slot is None when the array around an entry cannot be read."""
     a = Asset(uasset)
     prefix = f'/Game/Marvel/Characters/{hero}/{skin}/Materials/'
     short = {n: i for i, n in enumerate(a.names) if '/' not in n}
     mats = {i: short[n.rsplit('/', 1)[1]] for i, n in enumerate(a.names)
             if n.startswith(prefix) and n.rsplit('/', 1)[1] in short}
-    out, j, d = [], 0, uexp
+    none = a.names.index('None') if 'None' in a.names else -1
+    d = uexp
+
+    def entry(p):
+        if p < 0 or p + 20 > len(d):
+            return False
+        pi, pn, ai, an, sub = struct.unpack_from('<iiiii', d, p)
+        return pn == an == sub == 0 and ((pi == none and ai == none) or (pi in mats and ai == mats[pi]))
+
+    def slot_of(p):
+        start = p
+        while True:                      # walk back to the array's element count
+            if start >= 4:
+                n = struct.unpack_from('<i', d, start - 4)[0]
+                if (p - start) // 20 < n <= 256 and all(entry(start + 20 * i) for i in range(n)):
+                    return (p - start) // 20
+            if not entry(start - 20):
+                return None
+            start -= 20
+    out, j = [], 0
     while j + 20 <= len(d):
-        pi, pn, ai, an, sub = struct.unpack_from('<iiiii', d, j)
-        if pi in mats and pn == 0 and ai == mats[pi] and an == 0 and sub == 0:
-            out.append(a.names[pi]); j += 20
+        pi = struct.unpack_from('<i', d, j)[0]
+        if pi in mats and entry(j):
+            out.append((slot_of(j), a.names[pi])); j += 20
         else:
             j += 1
     return list(dict.fromkeys(out))
@@ -557,22 +579,25 @@ def _fake_forced_materials(retoc, work, inp, outl, legt, pairs, mod, log) -> lis
             vp, np_ = os.path.join(legt, tm.path[:-7]), os.path.join(outl, tm.path[:-7])
             vs = mr_explore.mesh_slots(Asset(open(vp + '.uasset', 'rb').read()), open(vp + '.uexp', 'rb').read())
             ns = mr_explore.mesh_slots(Asset(open(np_ + '.uasset', 'rb').read()), open(np_ + '.uexp', 'rb').read())
-            # an unnamed first entry that is no material (a physics asset…) is a misread, not a slot
-            clean = lambda sl: (sl[1:] if sl and (not sl[0][1] or sl[0][1] == 'None')
-                                and '/Materials/' not in (sl[0][0] or '') else sl)
-            vs, ns = clean(vs), clean(ns)
             if os.environ.get('MR_DEBUG_SLOTS'):
                 log(f'  DEBUG {tm.name} vs={vs[:3]} ns={ns[:3]}')
             used = {p for p, _ in ns}
-            for fp in forced:
-                idx = [i for i, (p, _) in enumerate(vs) if p == fp]
-                if len(idx) != 1 or idx[0] >= len(ns) or not ns[idx[0]][0] or fp in used:
+            for slot, fp in forced:
+                if slot is None:          # not read from the blueprint: only sure when one vanilla slot has it
+                    idx = [i for i, (p, _) in enumerate(vs) if p == fp]
+                    slot = idx[0] if len(idx) == 1 else None
+                if slot is None:
+                    log(f'  {fp.rsplit("/", 1)[1]} : emplacement imposé inconnu, non corrigé')
                     continue
-                src = ns[idx[0]][0]
-                if '/Materials/' not in src or ns[idx[0]][1] in (None, '', 'None'):
+                if slot >= len(ns) or not ns[slot][0] or fp in used:
+                    continue
+                src = ns[slot][0]
+                if '/Materials/' not in src or ns[slot][1] in (None, '', 'None'):
                     continue      # empty slot or not a material: leave the forced one alone
-                if src != fp and want.get(fp, src) == src:
-                    want[fp] = src
+                if src == fp:
+                    continue
+                if want.setdefault(fp, src) != src:
+                    log(f'  {fp.rsplit("/", 1)[1]} : imposé à plusieurs emplacements différents, un seul est corrigé')
     if not want:
         return []
     rel = lambda pkg: 'Marvel/Content' + pkg[len('/Game'):]
@@ -703,7 +728,9 @@ def _hardlink_game(paks: str, dest: str, log):
     os.makedirs(dest, exist_ok=True)
     n = 0
     for f in os.listdir(paks):
-        if (f.endswith('.utoc') or f.endswith('.ucas')) and not f.startswith('Patch_'):
+        # Patch_ included: recent skins only exist there, and the game reads it over the base files.
+        # Mods still win over it (checked after each extraction).
+        if f.endswith('.utoc') or f.endswith('.ucas'):
             os.link(os.path.join(paks, f), os.path.join(dest, f)); n += 1
     log(f'  {n} fichiers du jeu liés (hardlinks, rien n\'est copié).')
 

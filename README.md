@@ -43,7 +43,14 @@ of the same hero, for example the default skin, and creates a new small mod for 
   - **Delete** an outfit or mod (⋯ menu): files go to the Windows Recycle Bin, together with what only it needs (its
     original mod, moved versions relying on it, its add-ons) after a confirmation listing them.
 
+## Download
+Get `SkinShift-windows.zip` from the [releases](https://github.com/Flaimeur/skinshift/releases), extract the whole folder and
+run `SkinShift.exe`. Python is not needed. Settings and pictures are kept in that folder.
+
+To build it yourself: `pip install pyinstaller pillow numpy`, then `python build_exe.py`.
+
 ## Requirements
+To run from source:
 - Windows, Python 3.12+ with tkinter, and Pillow (`pip install pillow`).
 - [retoc](https://github.com/trumank/retoc) at `%USERPROFILE%\Tools\retoc\retoc.exe`, with `oo2core_9_win64.dll`
   next to it. The app can download retoc for you.
