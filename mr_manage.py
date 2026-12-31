@@ -83,11 +83,12 @@ class Entry:
     needs: list = field(default_factory=list)      # other mods its 3D models take materials etc. from
     audio: list = field(default_factory=list)      # sound banks it replaces (audio_parts)
     sounds: int = -1                               # sounds inside those banks (-1: not counted)
+    hint: str = ''                                 # hero guessed from icon, effect… names when no skin is touched
 
     @property
     def hero(self) -> str:
         hs = sorted({h for h, _ in (self.mesh_skins or self.skins)} or {a['hero'] for a in self.audio if a['hero']})
-        return hs[0] if len(hs) == 1 else ''
+        return hs[0] if len(hs) == 1 else '' if hs else self.hint
 
     @property
     def size(self) -> int:
@@ -106,6 +107,90 @@ def game_running() -> bool:
 def _norm(p: str) -> str:
     p = p.replace('\\', '/').replace('../../../', '')
     return re.sub(r'\.(uasset|uexp|ubulk|uptnl)$', '', p)
+
+
+_HERO_DIR = re.compile(r'/(10\d\d)(?:/|$)')
+_HERO_NAME = re.compile(r'(?:^|_)2?(10\d\d)\d{0,3}(?=_|$)')       # img_selecthero_1050001, img_battle_21031020_avatar
+_HERO_BADGE = re.compile(r'proficiency_badge_0(\d\d)\d{6}$')      # img_proficiency_badge_047000001: hero 1047
+
+
+def hero_hint(paths) -> str:
+    """The hero a mod without any skin file is about (effects, icons, badges…), '' when it is not clear."""
+    from collections import Counter
+    c = Counter()
+    for p in paths:
+        name = p.rsplit('/', 1)[-1]
+        b = _HERO_BADGE.search(name)
+        m = _HERO_DIR.search(p) or _HERO_NAME.search(name)
+        if b or m:
+            c['10' + b.group(1) if b else m.group(1)] += 1
+    if not c:
+        return ''
+    hero, n = c.most_common(1)[0]
+    return hero if n >= 0.8 * sum(c.values()) and 2 * n >= len(paths) else ''
+
+
+def toc_paths(utoc: str) -> list[str]:
+    """Package paths from a container's own file list, read directly. Some packing tools mark the container as
+    encrypted while the list is in clear: retoc stops on those. Raises ValueError when the list cannot be read."""
+    with open(utoc, 'rb') as f:
+        d = f.read()
+    try:
+        if d[:16] != b'-==--==--==--==-':
+            raise ValueError('pas un .utoc')
+        head, chunks, blocks, block_size, methods, method_len, _, index_size = struct.unpack_from('<8I', d, 20)
+        seeds, = struct.unpack_from('<I', d, 84)
+        plain, = struct.unpack_from('<I', d, 96)
+        pos = head + chunks * 22 + (seeds + plain) * 4 + blocks * block_size + methods * method_len
+        if d[80] & 4:                                  # signed: two signatures and one hash per block
+            n, = struct.unpack_from('<I', d, pos)
+            pos += 4 + 2 * n + 20 * blocks
+        end = pos + index_size
+        if not index_size or end > len(d):
+            raise ValueError('pas de liste de fichiers')
+
+        def u32():
+            nonlocal pos
+            if pos + 4 > end:
+                raise ValueError('liste de fichiers illisible')
+            pos += 4
+            return struct.unpack_from('<I', d, pos - 4)[0]
+
+        def text():
+            nonlocal pos
+            n = u32()
+            n = n - (1 << 32) if n >> 31 else n
+            size = -2 * n if n < 0 else n
+            if pos + size > end:
+                raise ValueError('liste de fichiers illisible')
+            raw = d[pos:pos + size]
+            pos += size
+            return raw.decode('utf-16-le' if n < 0 else 'utf-8').rstrip('\0')
+
+        def table(width):
+            n = u32()
+            if pos + 4 * width * n > end:
+                raise ValueError('liste de fichiers illisible')
+            return [tuple(u32() for _ in range(width)) for _ in range(n)]
+        mount = text()
+        dirs, files = table(4), table(3)
+        names = [text() for _ in range(u32())]
+        none, out, todo, seen = 0xFFFFFFFF, [], [(0, mount)], set()
+        while todo and dirs:
+            i, parent = todo.pop()
+            while i != none and i not in seen:
+                seen.add(i)
+                name, child, i_next, file = dirs[i]
+                here = parent if name == none else parent + names[name] + '/'
+                if child != none:
+                    todo.append((child, here))
+                while file != none and len(out) <= len(files):
+                    fname, file, _ = files[file]
+                    out.append(here + names[fname])
+                i = i_next
+        return [p.replace('../../../', '') for p in out if p.endswith(('.uasset', '.umap'))]
+    except (struct.error, IndexError, UnicodeDecodeError) as ex:
+        raise ValueError('liste de fichiers illisible') from ex
 
 
 def find(mods_dir: str) -> dict[str, Entry]:
@@ -164,7 +249,15 @@ class Scanner:
             finally:
                 pk.close()
         else:
-            paths = sorted({_norm(p) for p in self.retoc.list_paths(src)})
+            try:
+                paths = sorted({_norm(p) for p in self.retoc.list_paths(src)})
+            except core.RetargetError:
+                try:
+                    paths = sorted({_norm(p) for p in toc_paths(src)})
+                except ValueError:
+                    paths = []
+                if not paths:
+                    raise
         self.cache[key] = paths
         return paths
 
@@ -218,7 +311,7 @@ class Scanner:
         if not e.complete:
             return
         try:
-            e.paths = self._paths(e)
+            e.paths = [p for p in self._paths(e) if p.strip('/') != 'patched_files']   # a packing tool's marker
             if not e.legacy:
                 e.ids, e.mesh_imports = self._ids(e)
         except Exception as ex:      # unreadable: still listed, just without details
@@ -232,6 +325,7 @@ class Scanner:
             if s:
                 e.skins.add((s.group(1), s.group(2)))
         e.audio = audio_parts(e.paths)
+        e.hint = hero_hint(e.paths)
         if e.audio:
             e.sounds = self._sound_count(e)
         low = ' '.join(e.paths).lower()
@@ -455,9 +549,10 @@ def use_only(entries: dict[str, Entry], e: Entry) -> list[str]:
             gone[a.base] = a
     # custom colours of the skin this outfit goes on: "Porter" means this outfit only
     if e.mesh_skins:
-        for r in _recolors_on(entries, wear_skin(e)):
-            if r.base not in keep:
-                gone.setdefault(r.base, r)
+        for skin in {s for _, s in e.mesh_skins}:
+            for r in _recolors_on(entries, skin):
+                if r.base not in keep:
+                    gone.setdefault(r.base, r)
     # an original that an outfit staying on (on another skin) relies on, for its model or its materials, stays on
     changed = True
     while changed:
@@ -529,10 +624,6 @@ class Outfit:
         return src.base if src else None
 
 
-def wear_skin(e: Entry) -> str:
-    return sorted(e.mesh_skins)[0][1] if len(e.mesh_skins) == 1 else ''
-
-
 def base_skin(hero: str) -> str:
     return hero + '001'
 
@@ -547,15 +638,17 @@ def outfits(entries: dict[str, Entry], owned: dict | None = None):
     """(outfits by hero, extras by hero, unusable, orphans): the mods arranged the way a player thinks about them.
     owned: hero -> skins the player has (the base skin always counts); None = don't check.
     unusable: colours of a skin the player said they do not have, with no outfit to put them on.
-    orphans: [(add-on, start of the missing main mod's name or '')]."""
+    orphans: [(add-on, start of the missing main mod's name or '')].
+    Mods that fit nowhere else are extras of their hero (effects, icons…), or under '' without a clear hero."""
     es = [e for e in entries.values() if e.complete]
     moved = {main_of(entries, e).base for e in es if main_of(entries, e)}
     outs: dict[str, list[Outfit]] = {}
     family = set()
     for e in es:
-        if not e.mesh_skins or e.base in moved or len(e.mesh_skins) != 1:
+        if not e.mesh_skins or e.base in moved or len({h for h, _ in e.mesh_skins}) != 1:
             continue
-        hero, skin = sorted(e.mesh_skins)[0]
+        # one mod may replace a skin and its colour variants: it shows on the one the player has
+        hero, skin = sorted(e.mesh_skins, key=lambda x: (not owns(owned, *x), x))[0]
         o = Outfit(key=e.base, hero=hero, skin=skin, wear=e, main=main_of(entries, e))
         o.locked = not owns(owned, hero, skin)
         mains = {x.base for x in o.files}
@@ -611,6 +704,11 @@ def outfits(entries: dict[str, Entry], owned: dict | None = None):
                     for o in lst:             # an outfit moved to another skin keeps it as a possible colour
                         if a in o.colors and o.skin == v.skin:
                             o.colors.remove(a)
+    shown = {x.base for lst in outs.values() for o in lst for x in o.files + o.options + o.colors}
+    shown |= {a.base for lst in extras.values() for a in lst} | {a.base for a in unusable} | {a.base for a, _ in orphans}
+    for e in entries.values():
+        if e.base not in shown and not e.audio and e.base not in moved:         # sounds have their own page
+            extras.setdefault(e.hero, []).append(e)
     return outs, extras, unusable, orphans
 
 
@@ -622,7 +720,7 @@ def main_skin(e: Entry) -> str:
 
 
 def _mesh_outfit_on(entries, skin) -> bool:
-    return any(e.enabled and e.complete and e.mesh_skins and wear_skin(e) == skin for e in entries.values())
+    return any(e.enabled and e.complete and skin in {s for _, s in e.mesh_skins} for e in entries.values())
 
 
 def _recolors_on(entries, skin) -> list[Entry]:
@@ -708,7 +806,7 @@ def wear(entries: dict[str, Entry], o: Outfit) -> list[str]:
         return use_only(entries, o.wear)
     off = []                                   # the game's own look: switch off every outfit on this skin
     for e in list(entries.values()):
-        if e.enabled and e.complete and e.mesh_skins and wear_skin(e) == o.skin:
+        if e.enabled and e.complete and o.skin in {s for _, s in e.mesh_skins}:
             for x in [e] + [a for a in entries.values() if a.enabled and not a.mesh_skins
                             and {m.base for m in addon_mains(entries, a)} & {e.base}]:
                 if x.enabled:

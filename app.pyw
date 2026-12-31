@@ -12,6 +12,7 @@ import traceback
 import tkinter as tk
 import tkinter.font as tkfont
 import types
+import webbrowser
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +23,7 @@ import mr_explore  # noqa: E402
 import mr_manage  # noqa: E402
 import mr_migrate  # noqa: E402
 import mr_thumbs  # noqa: E402
+import mr_update  # noqa: E402
 
 try:
     from PIL import Image, ImageDraw, ImageTk
@@ -543,6 +545,11 @@ class App(tk.Tk):
         self._build()
         self.after(80, self._poll)
         self.after(150, self.init_env)
+        self.updating = False
+        # the installer of an update has closed by then: its temporary folder can go
+        self.after(60000, lambda: self.updating or threading.Thread(target=mr_update.clean_up, daemon=True).start())
+        if self.settings.get('check_updates', True):
+            self.after(3000, self.check_update)
 
     # ------------------------------------------------------------------ layout
     def _dark_titlebar(self):
@@ -978,6 +985,91 @@ class App(tk.Tk):
         self.page_wait.configure(text='Lecture des fichiers du jeu…')
         self.start_env()
 
+    # ------------------------------------------------------------------ updates (GitHub releases)
+    def check_update(self, asked=False):
+        """Look for a newer version in the background. asked: the player clicked, so always answer."""
+        def worker():
+            try:
+                rel, err = mr_update.check(), None
+            except Exception as e:             # offline, GitHub busy…: try again at the next start
+                rel, err = None, str(e)
+            self.ui(lambda: found(rel, err))
+
+        def found(rel, err):
+            if err:
+                self.write(f'Recherche de mise à jour impossible : {err}')
+            if rel:
+                self.offer_update(rel)
+            elif asked:
+                messagebox.showinfo(APP_NAME, f'Je n\'ai pas pu joindre GitHub :\n{err}' if err
+                                    else f'SkinShift {mr_update.VERSION} est à jour.', parent=self)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def offer_update(self, rel):
+        text = f'SkinShift {rel["version"]} est disponible (tu as la {mr_update.VERSION}).'
+        if mr_update.can_install():
+            self.show_banner(text + ' Tes favoris, images et réglages sont gardés.', OK, lambda: self.install_update(rel),
+                             'Mettre à jour')
+        else:
+            self.show_banner(text, OK, lambda: webbrowser.open(mr_update.PAGE), 'Voir sur GitHub')
+
+    def install_update(self, rel):
+        if self.updating:
+            return
+        m = self.manager
+        if self.busy or (m is not None and (m.scanning or m.moving)):     # e.g. still reading the mods: right after
+            self.show_banner('La mise à jour commencera dès que le travail en cours sera fini.', OK)
+            self.after(500, lambda: self.install_update(rel))
+            return
+        if not mr_update.writable():
+            messagebox.showwarning(APP_NAME, 'Je n\'ai pas le droit d\'écrire dans le dossier de SkinShift. Déplace-le '
+                                   'ailleurs (Documents par exemple) ou télécharge la mise à jour sur GitHub.', parent=self)
+            return
+        self.updating = True                   # no new 3D preview from now on (see _thumbs)
+        self.show_banner(None)
+
+        def progress(done, total):
+            text = f'Téléchargement de la mise à jour… {100 * done // total} %' if total else 'Téléchargement…'
+            if text != progress.last:
+                progress.last = text
+                self.ui(lambda: self.status_var.set(text))
+        progress.last = ''
+
+        def job():
+            try:
+                return mr_update.download(rel, progress), None
+            except Exception as e:
+                return None, str(e)
+
+        def done(res):
+            new, err = res
+            if err:
+                self.updating = False
+                self.status_var.set('Mise à jour impossible')
+                messagebox.showerror(APP_NAME, f'La mise à jour n\'a pas pu être téléchargée :\n{err}', parent=self)
+                self.offer_update(rel)
+                return
+            self.status_var.set('Installation de la mise à jour…')
+            leave()
+
+        def leave():
+            m = self.manager
+            if self.busy or (m is not None and (m.thumb_busy or m.scanning or m.moving)):
+                return self.after(500, leave)  # a 3D preview being made uses the program's files
+            self.save_settings()
+            try:
+                mr_update.start_install(done.new)
+            except OSError as e:
+                self.updating = False
+                messagebox.showerror(APP_NAME, f'La mise à jour n\'a pas pu démarrer : {e}', parent=self)
+                return
+            self.destroy()
+
+        def finish(res):
+            done.new = res[0]
+            done(res)
+        self.background('Téléchargement de la mise à jour…', job, finish)
+
     def _take_over(self, folder):
         try:
             self.settings = mr_migrate.take_over(folder, self.settings)
@@ -1136,6 +1228,18 @@ class App(tk.Tk):
         info = f'retoc : {self.retoc.exe}' if self.retoc else 'retoc : non installé'
         tk.Label(w, text=info, bg=PANEL, fg=FAINT, font=(FONT, 8)).pack(anchor='w', **pad)
         tk.Label(w, text=f'Cache des portraits : {mr_assets.CACHE}', bg=PANEL, fg=FAINT, font=(FONT, 8)).pack(anchor='w', **pad)
+        row = tk.Frame(w, bg=PANEL)
+        row.pack(fill='x', pady=(12, 0), **pad)
+        tk.Label(row, text=f'SkinShift {mr_update.VERSION}', bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side='left')
+        Button(row, 'Chercher une mise à jour', lambda: (w.destroy(), self.check_update(asked=True)), primary=False, width=190,
+               height=30, font_size=9).pack(side='left', padx=12)
+        auto = tk.BooleanVar(value=self.settings.get('check_updates', True))
+
+        def set_auto():
+            self.settings['check_updates'] = auto.get()
+            self.save_settings()
+        tk.Checkbutton(row, text='Chercher à chaque ouverture', variable=auto, command=set_auto, bg=PANEL, fg=MUTED,
+                       activebackground=PANEL, activeforeground=TEXT, selectcolor=CARD, font=(FONT, 9)).pack(side='left')
         Button(w, 'Reprendre un ancien dossier SkinShift…', lambda: self.pick_old(w), primary=False, width=290, height=32,
                font_size=9, bg=PANEL).pack(anchor='w', pady=(12, 0), **pad)
         btns = tk.Frame(w, bg=PANEL)
@@ -1828,6 +1932,7 @@ class ModsManager(tk.Frame):
         outs, extras, unusable, orphans = mr_manage.outfits(self.entries, self.app.settings.get('owned_skins', {}))
         self.outs = outs
         q = self.q_var.get().strip().lower()
+        others = extras.pop('', [])
         heroes = sorted(set(outs) | set(extras), key=lambda h: self.app.hero_name(h).lower())
         W, gap, cols, cw = self._layout()
         y, shown = 0, 0
@@ -1840,7 +1945,8 @@ class ModsManager(tk.Frame):
             lst.sort(key=lambda o: o.key not in favs)          # favourites first (stable: original order kept)
             if (self.only_fav or self.tag_filter) and not lst:
                 continue
-            ex = [a for a in extras.get(hero, []) if not q or q in (self.app.mod_label(a.base) + ' ' + self.app.hero_name(hero)).lower()]
+            ex = [a for a in extras.get(hero, [])
+                  if not q or q in (self.app.mod_label(a.base) + ' ' + a.base + ' ' + self.app.hero_name(hero)).lower()]
             if not lst and not ex:
                 continue
             shown += 1
@@ -1854,12 +1960,16 @@ class ModsManager(tk.Frame):
                 y += h + gap
             if ex:
                 y = self._draw_extras(ex, y, W) + int(6 * s)
+        def hero_of(a):
+            h = a.hero or (sorted(a.skins)[0][0] if len({h for h, _ in a.skins}) == 1 else '')
+            return self.app.hero_name(h) if h else ''
+
         def listed(a):
-            hero = self.app.hero_name(next(iter(a.skins))[0])
-            sk = self.app.skin_label(mr_manage.main_skin(a))
+            hero = hero_of(a)
+            sk = self.app.skin_label(mr_manage.main_skin(a)) if a.skins else ''
             hay = ' '.join([self.app.mod_label(a.base), a.base, hero, sk] + self.tags_of(a.base)).lower()
             return (not q or q in hay) and (not self.only_fav or a.base in self.favs()) and self._tag_ok(a.base)
-        by_name = lambda a: (self.app.hero_name(next(iter(a.skins))[0]).lower(), self.app.mod_label(a.base).lower())
+        by_name = lambda a: (hero_of(a).lower(), self.app.mod_label(a.base).lower())
         lost = {a.base: name for a, name in orphans}
         rows = sorted((a for a, _ in orphans if listed(a)), key=by_name)
         if rows:
@@ -1874,6 +1984,16 @@ class ModsManager(tk.Frame):
             y = self._draw_leftovers('INUTILISABLES CHEZ TOI', 'Recolorations de skins que tu n\'as pas cochés, sans modèle 3D à '
                                      'déplacer. Si tu as le skin, coche-le avec « Mes skins » sur la ligne du héros.', rows,
                                      lambda a: f'pour le skin : {self.app.skin_label(mr_manage.main_skin(a))}', y, W)
+        rows = sorted((a for a in others if listed(a)), key=by_name)
+        if rows:
+            shown += 1
+            y = self._draw_leftovers('AUTRES MODS', 'Interface, effets, plusieurs héros à la fois… : à utiliser avec n\'importe '
+                                     'quelle tenue.', rows, self._what_is, y, W)
+        rows = sorted((e for e in self.entries.values() if q and e.complete and e.audio and listed(e)), key=by_name)
+        if rows:
+            shown += 1
+            y = self._draw_leftovers('SONS', 'Un seul pack à la fois par banque de sons (détails dans l\'onglet Sons).', rows,
+                                     lambda a: 'pack de sons', y, W)
         if not shown:
             t = ink.text(W / 2, y + 40, 'Aucune tenue.' if not q else 'Aucune tenue ne correspond.', (FONT, 10), MUTED,
                          anchor='n')
@@ -1890,7 +2010,8 @@ class ModsManager(tk.Frame):
         ph = pic.height()
         t = ink.text(44, y + ph / 2, self.app.hero_name(hero).upper(), (FONT_TITLE, 14), TEXT, anchor='w')
         ink.text(self.list.canvas.bbox(t)[2] + 12, y + ph / 2,
-                 f'{len(lst)} tenue(s)  ·  une portée par skin (clic droit › Activer en plus pour en cumuler)',
+                 f'{len(lst)} tenue(s)  ·  une portée par skin (clic droit › Activer en plus pour en cumuler)' if lst
+                 else 'pas de tenue, seulement des extras',
                  (FONT, 9), MUTED, anchor='w')
         known = hero in self.app.settings.get('owned_skins', {})
         n_own = len(self.app.settings.get('owned_skins', {}).get(hero, [])) + 1
@@ -2051,12 +2172,22 @@ class ModsManager(tk.Frame):
     def _draw_extras(self, items, y, W):
         c, ink = self.list.canvas, self.ink
         bg = ink.rect(0, y, W, y + 10, CARD)
-        t = ink.text(12, y + 8, 'ACCESSOIRES ET EXTRAS (peluche, icônes…) : avec n\'importe quelle tenue', (FONT, 7, 'bold'), FAINT)
+        t = ink.text(12, y + 8, 'ACCESSOIRES ET EXTRAS (peluche, icônes, badges, effets…) : avec n\'importe quelle tenue', (FONT, 7, 'bold'), FAINT)
         cy = ink.bottom(t) + 4
         for a in items:
             cy = self._draw_option(12, cy, W - 24, a, items, self.app.mod_label(a.base))
         c.coords(bg, 0, y, W, cy + 6)
         return cy + 6
+
+    @staticmethod
+    def _what_is(a):
+        if not a.complete:
+            return '⚠ incomplet : il manque le ' + ', le '.join(
+                x for x in ('.pak', '.utoc', '.ucas') if x not in a.files
+                and not (x == '.pak' and any(k in a.files for k in mr_manage.OFF_EXTS)))
+        if a.error:
+            return 'contenu illisible par SkinShift'
+        return 'plusieurs héros' if a.skins else {'interface': 'interface'}.get(a.kind, 'effets et divers')
 
     def _draw_leftovers(self, title, why, items, detail, y, W):
         """Mods that have no card: one checkbox line each, with the reason."""
@@ -2067,9 +2198,9 @@ class ModsManager(tk.Frame):
         bg = ink.rect(0, top, W, top + 10, CARD)
         cy = top + 8
         for a in items:
-            hero = self.app.hero_name(next(iter(a.skins))[0])
+            hero = self.app.hero_name(a.hero) if a.hero else ''
             name = self.app.mod_label(a.base)
-            name = name if name.lower().startswith(hero.lower()) else f'{hero} · {name}'
+            name = name if not hero or name.lower().startswith(hero.lower()) else f'{hero} · {name}'
             cy = self._draw_option(12, cy, W - 24, a, items, f'{name}  —  {detail(a)}')
         c.coords(bg, 0, top, W, cy + 6)
         return cy + 6
@@ -2123,7 +2254,7 @@ class ModsManager(tk.Frame):
     def _thumbs(self):
         """Render missing outfit pictures one by one in the background (never while the game runs)."""
         self._thumb_after = None
-        if self.thumb_busy or not self.winfo_exists() or self.view != 'outfits':
+        if self.thumb_busy or self.app.updating or not self.winfo_exists() or self.view != 'outfits':
             return
         todo = [o for lst in getattr(self, 'outs', {}).values() for o in lst
                 if o.picture_base and not mr_thumbs.cached(o.picture_base) and o.picture_base not in self.thumb_failed
@@ -2245,7 +2376,7 @@ class ModsManager(tk.Frame):
         self._start_move(o)
 
     def _auto_move(self):
-        if not self.winfo_exists() or self.moving or self.view != 'outfits' or getattr(self, '_auto_wait', False):
+        if not self.winfo_exists() or self.moving or self.app.updating or self.view != 'outfits' or getattr(self, '_auto_wait', False):
             return
         todo = [o for lst in self.outs.values() for o in lst if o.locked and o.key not in self.move_failed
                 and not mr_manage.is_outdated(self.entries, o.wear)]
@@ -4194,7 +4325,11 @@ if __name__ == '__main__':
     if sys.argv[1:2] == ['--thumb']:         # packaged exe, started by itself to render one picture
         mr_thumbs.render_job()
         sys.exit()
+    if sys.argv[1:2] == ['--apply-update'] and len(sys.argv) == 4:       # new version, started by the old one
+        mr_update.apply_update(sys.argv[2], int(sys.argv[3]))
+        sys.exit()
     _own_taskbar_identity()
     if not _already_open():
+        mr_update.clean_up()
         mr_thumbs.drop_old_renders()
         App().mainloop()
