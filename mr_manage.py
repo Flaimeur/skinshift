@@ -96,7 +96,7 @@ class Entry:
 
 def game_running() -> bool:
     try:
-        out = subprocess.run(['tasklist', '/FI', f'IMAGENAME eq {GAME_EXE}', '/NH'], capture_output=True, text=True,
+        out = subprocess.run(['tasklist', '/FI', f'IMAGENAME eq {GAME_EXE}', '/NH'], capture_output=True, text=True, errors='replace',
                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=10).stdout
         return GAME_EXE.lower() in out.lower()
     except Exception:
@@ -389,7 +389,44 @@ def addon_mains(entries: dict[str, Entry], a: Entry) -> list[Entry]:
             best, out = score, [m]
         elif score == best:
             out.append(m)
-    return out if best >= 12 else []
+    if best >= 12:
+        return out
+    # short names (A_ElsaCammySweat / A_ElsaCammyVA): too little in common for the score, but the same stem
+    stem = addon_stem(a.base)
+    if not stem or len(stem) < 6:
+        return []
+    glued = a.base[len(stem):len(stem) + 1] != '_'
+    return [m for m in entries.values()
+            if m.mesh_skins and m.mesh_skins & a.skins and not main_of(entries, m)
+            and m.base.lower().startswith(stem.lower()) and (m.base[len(stem):len(stem) + 1] != '_') == glued]
+
+
+_ADDON_RE = re.compile(r'(?i:add[-_ ]?ons?(?![a-z])|addons|p?sweat|jiggle|heavybush|smallareola|blacklip|skinfix|opaque)'
+                       r'|Fade(?=_)')
+
+
+def addon_stem(base: str) -> str | None:
+    """What comes before the add-on word in a file name (A_Hela_XSweat_999_P -> A_Hela_X), None: not an add-on."""
+    m = _ADDON_RE.search(base)
+    return base[:m.start()].rstrip('_- ') if m else None
+
+
+def missing_main(entries: dict[str, Entry], a: Entry) -> str | None:
+    """None: not an add-on, or its main mod is there. Otherwise the start of the missing mod's file name
+    ('' when the add-on's name does not tell)."""
+    if a.mesh_skins:
+        return None
+    stem = addon_stem(a.base)
+    if stem is None or addon_mains(entries, a):
+        return None
+    if len(stem) < 6:
+        return ''
+    heroes = {h for h, _ in a.skins}
+    for m in entries.values():                # main mod on another skin, or made of textures only
+        if (m is not a and m.complete and m.base.lower().startswith(stem.lower()) and addon_stem(m.base) is None
+                and heroes & {h for h, _ in m.mesh_skins | m.skins}):
+            return None
+    return stem
 
 
 def use_only(entries: dict[str, Entry], e: Entry) -> list[str]:
@@ -507,8 +544,10 @@ def owns(owned: dict | None, hero: str, skin: str) -> bool:
 
 
 def outfits(entries: dict[str, Entry], owned: dict | None = None):
-    """(outfits by hero, extras by hero, unusable): the mods arranged the way a player thinks about them.
-    owned: hero -> skins the player has (the base skin always counts); None = don't check."""
+    """(outfits by hero, extras by hero, unusable, orphans): the mods arranged the way a player thinks about them.
+    owned: hero -> skins the player has (the base skin always counts); None = don't check.
+    unusable: colours of a skin the player said they do not have, with no outfit to put them on.
+    orphans: [(add-on, start of the missing main mod's name or '')]."""
     es = [e for e in entries.values() if e.complete]
     moved = {main_of(entries, e).base for e in es if main_of(entries, e)}
     outs: dict[str, list[Outfit]] = {}
@@ -534,7 +573,7 @@ def outfits(entries: dict[str, Entry], owned: dict | None = None):
                 used.add(a.base)
     # skins that receive an outfit: the game's own look stays wearable, with its colour tweaks
     extras: dict[str, list[Entry]] = {}
-    unusable = []
+    unusable, orphans = [], []
     for hero, lst in list(outs.items()):
         for skin in sorted({o.skin for o in lst}):
             lst.insert(0, Outfit(key='vanilla:' + skin, hero=hero, skin=skin, wear=None))
@@ -548,24 +587,31 @@ def outfits(entries: dict[str, Entry], owned: dict | None = None):
         if any('/Slots/' in p or '/UI/' in p for p in a.paths):
             extras.setdefault(hero, []).append(a)          # accessories (plush, pendant…), icons
             continue
+        lost = missing_main(entries, a)
+        if lost is not None:
+            orphans.append((a, lost))
+            continue
         skin = main_skin(a)
         placed = False
+        if owns(owned, hero, skin) and not any(o.wear is None and o.skin == skin for o in outs.get(hero, [])):
+            # it shows in game as it is, even without any 3D mod on that skin
+            outs.setdefault(hero, []).append(Outfit(key='vanilla:' + skin, hero=hero, skin=skin, wear=None))
         for o in outs.get(hero, []):
             src = o.main or o.wear            # the skin whose textures this outfit really uses
             if (o.wear is None and o.skin == skin) or (src is not None and skin in {s for _, s in src.mesh_skins}):
                 o.colors.append(a); placed = True
         if not placed:
             unusable.append(a)
-    # a recolour made for a skin that receives outfits is an outfit of its own (e.g. a custom skin): own card
+    # a recolour made for a skin shown here is an outfit of its own (e.g. a custom skin): own card
     for hero, lst in outs.items():
         for v in [o for o in lst if o.wear is None]:
             for a in list(v.colors):
                 if main_skin(a) == v.skin:
                     lst.insert(lst.index(v) + 1, Outfit(key=a.base, hero=hero, skin=v.skin, wear=a, recolor=True))
-                    for o in lst:
-                        if a in o.colors:
+                    for o in lst:             # an outfit moved to another skin keeps it as a possible colour
+                        if a in o.colors and o.skin == v.skin:
                             o.colors.remove(a)
-    return outs, extras, unusable
+    return outs, extras, unusable, orphans
 
 
 def main_skin(e: Entry) -> str:
@@ -769,7 +815,7 @@ def _extract(archive: str, dest: str):
     os.makedirs(dest, exist_ok=True)
     exe = next((p for p in SEVEN_ZIP if os.path.exists(p)), None) or shutil.which('7z')
     if exe:
-        r = subprocess.run([exe, 'x', '-y', f'-o{dest}', archive], capture_output=True, text=True,
+        r = subprocess.run([exe, 'x', '-y', f'-o{dest}', archive], capture_output=True, text=True, errors='replace',
                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if r.returncode not in (0, 1):
             raise core.RetargetError(f'7-Zip n\'a pas pu ouvrir {os.path.basename(archive)}')

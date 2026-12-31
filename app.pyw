@@ -20,6 +20,7 @@ import mr_core as core  # noqa: E402
 import mr_assets
 import mr_explore  # noqa: E402
 import mr_manage  # noqa: E402
+import mr_migrate  # noqa: E402
 import mr_thumbs  # noqa: E402
 
 try:
@@ -630,7 +631,7 @@ class App(tk.Tk):
         self.page = None
         self.page_mods_holder = tk.Frame(self.pages, bg=BG)
         self.manager = None
-        self.page_wait = tk.Label(self.page_mods_holder, text='Lecture de tes mods…', bg=BG, fg=MUTED, font=(FONT, 11))
+        self.page_wait = tk.Label(self.page_mods_holder, text='Lecture des fichiers du jeu…', bg=BG, fg=MUTED, font=(FONT, 11))
         self.page_wait.pack(pady=80)
         pm = self.page_move = tk.Frame(self.pages, bg=BG)
 
@@ -743,6 +744,13 @@ class App(tk.Tk):
             self.page_wait.destroy()
             self.manager = ModsManager(self, self.page_mods_holder)
             self.manager.pack(fill='both', expand=True)
+
+    def reading(self, done, total):
+        """Progress of the reading of ~mods, before the outfits page exists."""
+        text = f'Lecture des mods… {done} / {total}'
+        self.status_var.set(text)
+        if self.manager is None and self.page_wait.winfo_exists():
+            self.page_wait.configure(text=text)
 
     def launch_game(self):
         if mr_manage.game_running():
@@ -945,6 +953,66 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------------ environment
     def init_env(self):
+        if os.path.exists(SETTINGS):
+            return self.start_env()
+        # first start in this folder: look for an older SkinShift with favourites and pictures
+        self.status_var.set('Recherche d\'un ancien SkinShift…')
+        self.page_wait.configure(text='Première ouverture : recherche d\'un ancien SkinShift…')
+
+        def worker():
+            try:
+                olds = mr_migrate.find_old()
+            except Exception:
+                self.write(traceback.format_exc())
+                olds = []
+            self.ui(lambda: self._offer_old(olds))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _offer_old(self, olds):
+        for o in olds[:3]:
+            if messagebox.askyesno(APP_NAME, 'J\'ai trouvé un ancien dossier SkinShift :\n\n' + o.describe()
+                                   + '\n\nReprendre ses favoris, images et réglages ? L\'ancien dossier ne sera pas modifié.',
+                                   parent=self):
+                self._take_over(o.folder)
+                break
+        self.page_wait.configure(text='Lecture des fichiers du jeu…')
+        self.start_env()
+
+    def _take_over(self, folder):
+        try:
+            self.settings = mr_migrate.take_over(folder, self.settings)
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f'Reprise impossible : {e}', parent=self)
+            return False
+        self.install_var.set(self.settings.get('install', True))
+        self.img.cache.clear()
+        self.write(f'Réglages repris de {folder}')
+        return True
+
+    def pick_old(self, parent):
+        """Settings window: take over an older folder chosen by hand."""
+        d = filedialog.askdirectory(parent=parent, title='Dossier de l\'ancien SkinShift (celui qui contient settings.json)')
+        if not d:
+            return
+        old = mr_migrate.inspect(d)
+        if old is None:
+            messagebox.showinfo(APP_NAME, 'Je ne trouve ni favoris ni images SkinShift dans ce dossier.', parent=parent)
+            return
+        if self.busy or (self.manager is not None and self.manager.scanning):
+            messagebox.showinfo(APP_NAME, 'Une lecture est en cours : réessaie dans un instant.', parent=parent)
+            return
+        if not messagebox.askyesno(APP_NAME, old.describe() + '\n\nReprendre ces réglages ? Ils remplacent les réglages '
+                                   'actuels, dont une copie est gardée à côté.', parent=parent):
+            return
+        if self._take_over(old.folder):
+            parent.destroy()
+            if os.path.isdir(self.settings.get('paks', '')):
+                self.paks_var.set(self.settings['paks'])
+            if self.manager is not None:
+                self.manager.fill()
+            self.reload_game()
+
+    def start_env(self):
         found = core.find_paks_dirs()
         saved = self.settings.get('paks')
         self.paks_choices = ([saved] if saved and os.path.isdir(saved) else []) + [f for f in found if f != saved]
@@ -996,12 +1064,14 @@ class App(tk.Tk):
             mods_dir = os.path.join(paks, '~mods')
             found = []
             if os.path.isdir(mods_dir):
-                for f in sorted(os.listdir(mods_dir)):
-                    if f.endswith('.utoc'):
-                        try:
-                            found.append(core.scan_mod(self.retoc, os.path.join(mods_dir, f)))
-                        except core.RetargetError:
-                            pass
+                files = [f for f in sorted(os.listdir(mods_dir)) if f.endswith('.utoc')]
+                for i, f in enumerate(files):
+                    if i % 10 == 0:
+                        self.ui(lambda i=i: self.reading(i, len(files)))
+                    try:
+                        found.append(core.scan_mod(self.retoc, os.path.join(mods_dir, f)))
+                    except core.RetargetError:
+                        pass
             return game, found, core.incomplete_mods(mods_dir)
 
         def done(res):
@@ -1066,6 +1136,8 @@ class App(tk.Tk):
         info = f'retoc : {self.retoc.exe}' if self.retoc else 'retoc : non installé'
         tk.Label(w, text=info, bg=PANEL, fg=FAINT, font=(FONT, 8)).pack(anchor='w', **pad)
         tk.Label(w, text=f'Cache des portraits : {mr_assets.CACHE}', bg=PANEL, fg=FAINT, font=(FONT, 8)).pack(anchor='w', **pad)
+        Button(w, 'Reprendre un ancien dossier SkinShift…', lambda: self.pick_old(w), primary=False, width=290, height=32,
+               font_size=9, bg=PANEL).pack(anchor='w', pady=(12, 0), **pad)
         btns = tk.Frame(w, bg=PANEL)
         btns.pack(fill='x', pady=18, **pad)
 
@@ -1576,6 +1648,7 @@ class ModsManager(tk.Frame):
         self.running = False
         self.changed = False
         self.scanning = False
+        self.progress = (0, 0)       # mods read / mods to read
         self.filter = 'all'
         self.view = 'outfits'
         self.thumb_busy = False
@@ -1752,7 +1825,7 @@ class ModsManager(tk.Frame):
         keep = self._begin_draw()
         self._chips()
         ink, s = self.ink, self.app.scale
-        outs, extras, unusable = mr_manage.outfits(self.entries, self.app.settings.get('owned_skins', {}))
+        outs, extras, unusable, orphans = mr_manage.outfits(self.entries, self.app.settings.get('owned_skins', {}))
         self.outs = outs
         q = self.q_var.get().strip().lower()
         heroes = sorted(set(outs) | set(extras), key=lambda h: self.app.hero_name(h).lower())
@@ -1761,7 +1834,7 @@ class ModsManager(tk.Frame):
         for hero in heroes:
             favs = self.favs()
             lst = [o for o in outs.get(hero, [])
-                   if (not q or q in (self.outfit_name(o) + ' ' + self.app.hero_name(hero) + ' '
+                   if (not q or q in (self.outfit_name(o) + ' ' + o.key + ' ' + self.app.hero_name(hero) + ' '
                                       + ' '.join(self.tags_of(o.key))).lower())
                    and (not self.only_fav or o.key in favs) and self._tag_ok(o.key)]
             lst.sort(key=lambda o: o.key not in favs)          # favourites first (stable: original order kept)
@@ -1781,11 +1854,26 @@ class ModsManager(tk.Frame):
                 y += h + gap
             if ex:
                 y = self._draw_extras(ex, y, W) + int(6 * s)
-        if unusable and not q:
-            t = ink.text(0, y + int(18 * s), 'INUTILISABLES CHEZ TOI', (FONT_TITLE, 11), MUTED)
-            t = ink.text(0, ink.bottom(t) + 4, 'Recolorations de skins que tu n\'as pas, sans modèle 3D à déplacer : '
-                         + ', '.join(self.app.mod_label(a.base) for a in unusable), (FONT, 8), FAINT, width=W)
-            y = ink.bottom(t)
+        def listed(a):
+            hero = self.app.hero_name(next(iter(a.skins))[0])
+            sk = self.app.skin_label(mr_manage.main_skin(a))
+            hay = ' '.join([self.app.mod_label(a.base), a.base, hero, sk] + self.tags_of(a.base)).lower()
+            return (not q or q in hay) and (not self.only_fav or a.base in self.favs()) and self._tag_ok(a.base)
+        by_name = lambda a: (self.app.hero_name(next(iter(a.skins))[0]).lower(), self.app.mod_label(a.base).lower())
+        lost = {a.base: name for a, name in orphans}
+        rows = sorted((a for a, _ in orphans if listed(a)), key=by_name)
+        if rows:
+            shown += 1
+            y = self._draw_leftovers('ADD-ONS SANS LEUR MOD PRINCIPAL', 'Ces mods complètent un autre mod qui n\'est pas '
+                                     'dans ~mods. Installe le mod principal pour qu\'ils servent à quelque chose.', rows,
+                                     lambda a: f'il manque : {pretty_mod_name(lost[a.base])}' if lost[a.base]
+                                     else 'mod principal introuvable', y, W)
+        rows = sorted((a for a in unusable if listed(a)), key=by_name)
+        if rows:
+            shown += 1
+            y = self._draw_leftovers('INUTILISABLES CHEZ TOI', 'Recolorations de skins que tu n\'as pas cochés, sans modèle 3D à '
+                                     'déplacer. Si tu as le skin, coche-le avec « Mes skins » sur la ligne du héros.', rows,
+                                     lambda a: f'pour le skin : {self.app.skin_label(mr_manage.main_skin(a))}', y, W)
         if not shown:
             t = ink.text(W / 2, y + 40, 'Aucune tenue.' if not q else 'Aucune tenue ne correspond.', (FONT, 10), MUTED,
                          anchor='n')
@@ -1968,6 +2056,22 @@ class ModsManager(tk.Frame):
         for a in items:
             cy = self._draw_option(12, cy, W - 24, a, items, self.app.mod_label(a.base))
         c.coords(bg, 0, y, W, cy + 6)
+        return cy + 6
+
+    def _draw_leftovers(self, title, why, items, detail, y, W):
+        """Mods that have no card: one checkbox line each, with the reason."""
+        c, ink, s = self.list.canvas, self.ink, self.app.scale
+        t = ink.text(0, y + int(18 * s), f'{title}  ({len(items)})', (FONT_TITLE, 11), MUTED)
+        t = ink.text(0, ink.bottom(t) + 4, why, (FONT, 8), FAINT, width=W)
+        top = ink.bottom(t) + 6
+        bg = ink.rect(0, top, W, top + 10, CARD)
+        cy = top + 8
+        for a in items:
+            hero = self.app.hero_name(next(iter(a.skins))[0])
+            name = self.app.mod_label(a.base)
+            name = name if name.lower().startswith(hero.lower()) else f'{hero} · {name}'
+            cy = self._draw_option(12, cy, W - 24, a, items, f'{name}  —  {detail(a)}')
+        c.coords(bg, 0, top, W, cy + 6)
         return cy + 6
 
     def _picture(self, path, w, h, waiting=False, blur=False):
@@ -2818,16 +2922,25 @@ class ModsManager(tk.Frame):
             return
         self._sig = sig
         self.scanning = True
+        self.progress = (0, 0)
         if not self.entries:
-            self.ink.clear()
-            self.ink.text(max(200, self.list.canvas.winfo_width() / 2), 40, 'Lecture des mods…', (FONT, 10), MUTED, anchor='n')
+            self._draw_reading()
         app = self.app
+
+        def progress(done, total):
+            self.progress = (done, total)
+            if self.winfo_exists() and self.scanning and not self.entries:
+                self._draw_reading()
 
         def worker():
             try:
                 es = mr_manage.find(self.mods_dir())
                 sc = mr_manage.Scanner(app.retoc, app.oodle_dll())
-                for e in es.values():
+                last = 0.0
+                for i, e in enumerate(es.values()):
+                    if time.time() - last > 0.15:
+                        last = time.time()
+                        app.ui(lambda i=i: progress(i, len(es)))
                     sc.read(e)
                 sc.save()
                 mr_manage.find_conflicts(es)
@@ -2836,6 +2949,13 @@ class ModsManager(tk.Frame):
                 res = ({}, False, traceback.format_exc())
             app.ui(lambda: self._scanned(*res))
         threading.Thread(target=worker, daemon=True).start()
+
+    def _draw_reading(self):
+        self._begin_draw()
+        done, total = self.progress
+        text = 'Lecture des mods…' + (f' {done} / {total}' if total else '')
+        self.ink.text(max(200, self.list.canvas.winfo_width() / 2), 40, text, (FONT, 10), MUTED, anchor='n')
+        self._end_draw(0, 80)
 
     def _scanned(self, es, running, err):
         self.scanning = False
@@ -2885,6 +3005,9 @@ class ModsManager(tk.Frame):
         if not self.winfo_exists():
             return
         self.after_idle(self._fit_bar)
+        if self.scanning and not self.entries:       # not read yet: do not say the folder is empty
+            self._chips()
+            return self._draw_reading()
         if self.view == 'outfits':
             return self.fill_outfits()
         if self.view == 'sounds':

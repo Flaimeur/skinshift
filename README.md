@@ -66,6 +66,9 @@ pythonw app.pyw
 
 There is also a CLI: `python mr_core.py --help`.
 
+**Updating**: on its first start in a new folder, SkinShift looks for an older SkinShift folder and offers to take over
+its favourites, pictures and settings (also in ⚙ Réglages). The old folder is only read.
+
 ## Files
 | File | Role |
 |---|---|
@@ -75,6 +78,7 @@ There is also a CLI: `python mr_core.py --help`.
 | `mr_pak.py` | Reader for encrypted legacy `.pak` files (NetEase partial encryption, Oodle) |
 | `_b3.py` | Small pure-Python BLAKE3, used by the pak reader |
 | `mr_manage.py` | My outfits: mod contents (cached in `mods_cache.json`), outfits and add-ons, clashes, switch on/off, moving to an owned skin |
+| `mr_migrate.py` | Finds an older SkinShift folder and takes over its favourites, pictures and settings |
 | `mr_thumbs.py` | Outfit pictures: 3D renders in a separate process, your own pictures, cached in `cache/thumbs/` |
 | `mr_explore.py` | Mod explorer: extraction, texture decoding (inline and streamed mips), mesh geometry, UVs, sections and material colours, software renderer, Wwise banks |
 | `make_logo.py` | Generates the logo in `assets/` |
