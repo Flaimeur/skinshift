@@ -2145,17 +2145,31 @@ class ModsManager(tk.Frame):
                     cy = self._draw_option(bx, cy, bw, a, o.colors, self.app.mod_label(a.base))
         return bg, cy + 10 - y
 
-    def _draw_option(self, x, y, w, a, pool, text):
-        """Checkbox line of an option; returns the y below it."""
+    def _draw_option(self, x, y, w, a, pool, text, trash=False):
+        """Checkbox line of an option; returns the y below it. trash: with a bin icon after the text."""
         c, ink = self.list.canvas, self.ink
         bp = _font_px(c, (FONT, 12))
         box = ink.icon(x, y + 1, '☑' if a.enabled else '☐', bp, ACCENT if a.enabled else MUTED)
-        lbl = ink.text(x + bp + 8, y + 2, text, (FONT, 9), TEXT if a.enabled else MUTED, width=max(80, w - bp - 8))
+        room = bp + 14 if trash else 0
+        lbl = ink.text(x + bp + 8, y + 2, text, (FONT, 9), TEXT if a.enabled else MUTED, width=max(80, w - bp - 8 - room))
         clash = mr_manage.option_clashes(self.entries, a, pool)
         tip = (f'Une seule à la fois avec : {", ".join(self.app.mod_label(b.base) for b in clash)}' if clash else '') or a.base
-        ink.bind([box, lbl], click=lambda e: self.set_option(a, not a.enabled, clash), tip=tip)
+        menu = lambda e: self._option_menu(a, e)
+        ink.bind([box, lbl], click=lambda e: self.set_option(a, not a.enabled, clash), menu=menu, tip=tip)
+        if trash:
+            can = ink.icon(c.bbox(lbl)[2] + 14, y + 1, '🗑', bp, FAINT)
+            ink.bind([can], click=lambda e: self.delete_item(a), menu=menu, tip='Supprimer ce mod (vers la Corbeille)')
         self.opt_rows.setdefault(a.base, []).append((box, lbl, bp))
         return max(ink.bottom(lbl), y + bp + 2) + 3
+
+    def _option_menu(self, a, event):
+        m = tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0,
+                    font=(FONT, 10))
+        m.add_command(label='✎  Renommer…', command=lambda: self.rename(a))
+        m.add_command(label='🔍  Voir le contenu du mod', command=lambda: self.app.open_explorer(a.base))
+        m.add_separator()
+        m.add_command(label='🗑  Supprimer (vers la Corbeille)…', command=lambda: self.delete_item(a))
+        m.tk_popup(event.x_root, event.y_root)
 
     def zoom_picture(self, o):
         g = self.gallery(o)
@@ -2180,7 +2194,7 @@ class ModsManager(tk.Frame):
         t = ink.text(12, y + 8, 'ACCESSOIRES ET EXTRAS (peluche, icônes, effets…) : avec n\'importe quelle tenue', (FONT, 7, 'bold'), FAINT)
         cy = ink.bottom(t) + 4
         for a in items:
-            cy = self._draw_option(12, cy, W - 24, a, items, self.app.mod_label(a.base))
+            cy = self._draw_option(12, cy, W - 24, a, items, self.app.mod_label(a.base), trash=True)
         c.coords(bg, 0, y, W, cy + 6)
         return cy + 6
 
@@ -2208,7 +2222,7 @@ class ModsManager(tk.Frame):
             hero = self.app.hero_name(a.hero) if a.hero else ''
             name = self.app.mod_label(a.base)
             name = name if not hero or name.lower().startswith(hero.lower()) else f'{hero} · {name}'
-            cy = self._draw_option(12, cy, W - 24, a, items, f'{name}  —  {detail(a)}')
+            cy = self._draw_option(12, cy, W - 24, a, items, f'{name}  —  {detail(a)}', trash=True)
         c.coords(bg, 0, top, W, cy + 6)
         return cy + 6
 
