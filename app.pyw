@@ -2326,8 +2326,10 @@ class ModsManager(tk.Frame):
         w.after(10, lambda: App._dark_titlebar(w))
         tk.Label(w, text=f'QUELS SKINS DE {app.hero_name(hero).upper()} AS-TU ?', bg=BG, fg=TEXT,
                  font=(FONT_TITLE, 14)).pack(anchor='w', padx=20, pady=(16, 2))
-        tk.Label(w, text='Clique sur ceux que tu possèdes. Un mod fait pour un skin que tu n\'as pas sera mis '
-                         'automatiquement sur ton skin de base.', bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor='w', padx=20)
+        tk.Label(w, text='Clique sur ceux que tu possèdes. Un mod avec un modèle 3D fait pour un skin que tu n\'as '
+                         'pas sera mis automatiquement sur ton skin de base.\nUne simple recoloration ne peut pas être '
+                         'déplacée : elle ne marche que sur son propre skin.', bg=BG, fg=MUTED, font=(FONT, 9),
+                 justify='left').pack(anchor='w', padx=20)
         grid = tk.Frame(w, bg=BG)
         grid.pack(padx=20, pady=14)
         sel = set(cur)
@@ -2366,10 +2368,23 @@ class ModsManager(tk.Frame):
             w.destroy()
             self.move_failed.clear()
             self.fill()
+            app.status_var.set(self._owned_result(hero))
         bar = tk.Frame(w, bg=BG)
         bar.pack(fill='x', padx=20, pady=(0, 16))
         Button(bar, 'Enregistrer', save, width=150, height=38, font_size=10, bg=BG).pack(side='right')
         Button(bar, 'Annuler', w.destroy, primary=False, width=110, height=38, font_size=10, bg=BG).pack(side='right', padx=8)
+
+    def _owned_result(self, hero):
+        """What choosing the owned skins of a hero leads to, in one line."""
+        outs, _, unusable, _ = mr_manage.outfits(self.entries, self.app.settings.get('owned_skins', {}))
+        n = sum(o.locked for o in outs.get(hero, []))
+        k = sum(a.skins and sorted(a.skins)[0][0] == hero for a in unusable)
+        auto = self.app.settings.get('auto_move', True)
+        t = [f'{n} mod(s) à mettre sur ton skin' + ('' if auto else ' (déplacement automatique désactivé)') if n
+             else 'aucun mod à déplacer']
+        if k:
+            t.append(f'{k} recoloration(s) sans modèle 3D, impossible(s) à déplacer')
+        return f'{self.app.hero_name(hero)} : ' + ', '.join(t)
 
     def move_now(self, o):
         self.move_failed.pop(o.key, None)
