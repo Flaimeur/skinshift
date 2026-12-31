@@ -552,6 +552,12 @@ def skin_bp_forced(uasset: bytes, uexp: bytes, hero: str, skin: str) -> list[tup
     return list(dict.fromkeys(out))
 
 
+def _other_form(package: str, mesh: Mesh) -> bool:
+    """True when a material belongs to the hero's other form (10290 Magik / 10291 Darkchylde), not to this mesh."""
+    own = re.findall(rf'_({mesh.hero}\d)_', package.rsplit('/', 1)[1])
+    return len(mesh.prefix) == len(mesh.hero) + 1 and bool(own) and mesh.prefix not in own
+
+
 def _fake_forced_materials(retoc, work, inp, outl, legt, pairs, mod, log) -> list[str]:
     import mr_explore
     hero, target = pairs[0][1].hero, pairs[0][1].skin
@@ -583,6 +589,8 @@ def _fake_forced_materials(retoc, work, inp, outl, legt, pairs, mod, log) -> lis
                 log(f'  DEBUG {tm.name} vs={vs[:3]} ns={ns[:3]}')
             used = {p for p, _ in ns}
             for slot, fp in forced:
+                if _other_form(fp, tm):   # Magik's material in Darkchylde's copy: it would break the Magik worn with it
+                    continue
                 if slot is None:          # not read from the blueprint: only sure when one vanilla slot has it
                     idx = [i for i, (p, _) in enumerate(vs) if p == fp]
                     slot = idx[0] if len(idx) == 1 else None
