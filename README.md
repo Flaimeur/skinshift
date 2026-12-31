@@ -29,6 +29,8 @@ of the same hero, for example the default skin, and creates a new small mod for 
   - **Wear** switches the outfit on with what it needs (the original mod a moved version relies on) and switches off
     the other outfits of the same skin. Add-ons (physics, sweat, colour variants…) are checkboxes explained in plain
     words; add-ons that replace the same files are mutually exclusive.
+  - **Recolour** an outfit (palette button): its main colours are found for you, pick new ones with a 3D preview; the result
+    is a small add-on mod tied to the outfit, the original is not changed. Only pictures inside the mod are recoloured.
   - Tie an accessory or effect to the outfits of your choice (chain icon, or right-click): it goes on and off with them.
   - Favourites, custom names, accessories (items that work with any outfit) and mods you cannot use are shown apart.
   - **Your skins**: tick the skins you own per hero. A mod made for a skin you don't own is moved onto your base skin
@@ -86,6 +88,7 @@ its favourites, pictures and settings (also in ⚙ Réglages). The old folder is
 | `mr_manage.py` | My outfits: mod contents (cached in `mods_cache.json`), outfits and add-ons, clashes, switch on/off, moving to an owned skin |
 | `mr_migrate.py` | Finds an older SkinShift folder and takes over its favourites, pictures and settings |
 | `mr_update.py` | Updates from the GitHub releases: check, download (SHA-256 verified), install |
+| `mr_recolor.py` | New colours for an outfit: palette, preview, DXT/BC7 pictures, packing the add-on mod |
 | `mr_thumbs.py` | Outfit pictures: 3D renders in a separate process, your own pictures, cached in `cache/thumbs/` |
 | `mr_explore.py` | Mod explorer: extraction, texture decoding (inline and streamed mips), mesh geometry, UVs, sections and material colours, software renderer, Wwise banks |
 | `make_logo.py` | Generates the logo in `assets/` |

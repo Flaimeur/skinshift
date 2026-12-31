@@ -77,6 +77,8 @@ class Contents:
         self.inp = None
         self.extra = os.path.join(self.dir, 'extra')
         self.tex_cache = {}
+        self.tex_from = {}               # material -> picture file its colour came from
+        self.tri_tex = None              # of the last model read: that file for each triangle
         self.missing = set()
 
     def _rel(self, pkg):
@@ -286,12 +288,13 @@ def data_resources(a: core.Asset):
 
 
 BULK_SEPARATE = 0x0100    # BULKDATA_PayloadInSeperateFile
+BULK_OPTIONAL = 0x0800    # BULKDATA_OptionalPayload: in the .uptnl (biggest size of some pictures)
 BULK_AT_END = 0x0001      # BULKDATA_PayloadAtEndOfFile
 
 
 def bulk_bytes(f: str, a: core.Asset, uexp: bytes, res: dict) -> bytes | None:
     if res['legacy'] & BULK_SEPARATE:
-        b = f[:-7] + '.ubulk'
+        b = f[:-7] + ('.uptnl' if res['legacy'] & BULK_OPTIONAL else '.ubulk')
         if not os.path.exists(b):
             return None
         with open(b, 'rb') as fh:
@@ -690,6 +693,7 @@ def material_color(c: 'Contents', mat_pkg: str, depth=0):
                 try:
                     im, _ = decode_texture(tf, 512)
                     res = im.convert('RGB')
+                    c.tex_from[mat_pkg] = tf
                     break
                 except Exception:
                     pass
@@ -697,6 +701,7 @@ def material_color(c: 'Contents', mat_pkg: str, depth=0):
             for pp in parents:
                 res = material_color(c, pp, depth + 1)
                 if res is not None:
+                    c.tex_from[mat_pkg] = c.tex_from.get(pp)
                     break
     c.tex_cache[mat_pkg] = res
     return res
@@ -728,11 +733,15 @@ def textured_model(c: 'Contents', f: str, log=print):
         secs = mesh_sections(d, idx_off, m) if idx_off else None
         hd = open(f[:-7] + '.uexp', 'rb').read()
         slots = mesh_slots(a, hd)
+        if secs and slots and min(s[0] for s in secs) >= len(slots):    # some mods number their materials from 40
+            first = min(s[0] for s in secs)
+            secs = [(mi - first, base, nt) for mi, base, nt in secs]
         if uv is None or not secs:
             log(f'  textures : UV={uv is not None} sections={bool(secs)}')
             break
         cols = np.full((len(tris), 3), 0.78)
         keep = np.ones(len(tris), bool)
+        tri_tex = np.full(len(tris), None, object)       # picture each triangle takes its colour from
         cen = uv[tris].mean(1)  # UV centre of each triangle
         mats = [slots[mi][0] for mi, _, _ in secs if mi < len(slots) and slots[mi][0]]
         c.prefetch(mats)
@@ -758,6 +767,8 @@ def textured_model(c: 'Contents', f: str, log=print):
             u = cen[t0:t0 + nt]
             x = ((u[:, 0] % 1.0) * 255).astype(int); y = ((u[:, 1] % 1.0) * 255).astype(int)
             cols[t0:t0 + nt] = arr[y, x]
+            tri_tex[t0:t0 + nt] = c.tex_from.get(mat)
         tris, cols = tris[keep], cols[keep]
+        c.tri_tex = tri_tex[keep]
         break
     return pts, tris, cols, info

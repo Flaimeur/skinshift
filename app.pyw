@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,7 +14,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import types
 import webbrowser
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -83,7 +84,7 @@ def pretty_mod_name(base: str) -> str:
 ICONS = {
     '⚙': 0xE713, '🔍': 0xE721, '⌕': 0xE721, '📁': 0xE8B7, '⟳': 0xE72C, '↺': 0xE72C, '⟲': 0xE72C, '＋': 0xE710,
     '📦': 0xE7B8, '▶': 0xE768, '⚠': 0xE7BA, '☆': 0xE734, '★': 0xE735, '✎': 0xE70F, '🖼': 0xE91B, '⋯': 0xE712,
-    '✓': 0xE73E, '✔': 0xE73E, '🏷': 0xE8EC, '🗑': 0xE74D, '🔗': 0xE71B, '💾': 0xE74E, '⇄': 0xE8AB, '⏳': 0xE823, '📋': 0xE77F,
+    '✓': 0xE73E, '✔': 0xE73E, '🏷': 0xE8EC, '🗑': 0xE74D, '🔗': 0xE71B, '🎨': 0xE790, '💾': 0xE74E, '⇄': 0xE8AB, '⏳': 0xE823, '📋': 0xE77F,
     '📄': 0xE8A5, '🔊': 0xE767, '➜': 0xE72A, '✕': 0xE711, '🎨': 0xE790, '👗': 0xE771, '👕': 0xE77B, '🎽': 0xE716,
     '☑': 0xE73A, '☐': 0xE739,
 }
@@ -2154,6 +2155,9 @@ class ModsManager(tk.Frame):
         ink.button(bx + bw - 36, cy, 36, bh, '⋯', lambda e: self._outfit_menu(o, e), fs=12, tip='Renommer, favori, image, tags…')
         ink.button(bx + bw - 76, cy, 36, bh, '🖼', lambda e: self.pick_picture(o), fs=10,
                    tip='Ajouter tes images (plusieurs possibles) · flèches ‹ › sur l\'image pour les faire défiler')
+        if o.wear is not None and not o.recolor:
+            ink.button(bx + bw - 116, cy, 36, bh, '🎨', lambda e: self.recolor_dialog(o), fs=10,
+                       tip='Créer une recoloration : choisis de nouvelles couleurs pour cette tenue')
         cy += bh + 4
         if o.options:
             t = ink.text(bx, cy + 4, 'OPTIONS', (FONT, 7, 'bold'), FAINT)
@@ -2219,6 +2223,237 @@ class ModsManager(tk.Frame):
         m.add_separator()
         m.add_command(label='🗑  Supprimer (vers la Corbeille)…', command=lambda: self.delete_item(a))
         m.tk_popup(event.x_root, event.y_root)
+
+    # ------------------------------------------------------------ new colours
+    def recolor_dialog(self, o):
+        """Choose new colours for an outfit, see them in 3D, and make them an add-on mod tied to it."""
+        app, src = self.app, o.main or o.wear
+        w = self._recolor_win = tk.Toplevel(self)
+        w.title(f'{APP_NAME} — créer une recoloration')
+        w.configure(bg=BG)
+        w.transient(self.winfo_toplevel())
+        w.after(10, lambda: App._dark_titlebar(w))
+        st = {'job': None, 'changes': {}, 'after': None, 'turn': 0, 'busy': False, 'gone': False}
+        w._st = st
+        tk.Label(w, text='CRÉER UNE RECOLORATION', bg=BG, fg=TEXT, font=(FONT_TITLE, 14)).pack(anchor='w', padx=20, pady=(16, 2))
+        tk.Label(w, text=f'{self.outfit_name(o)}  ·  le mod d\'origine n\'est pas modifié', bg=BG, fg=MUTED,
+                 font=(FONT, 9)).pack(anchor='w', padx=20)
+        body = tk.Frame(w, bg=BG)
+        body.pack(fill='both', expand=True, padx=20, pady=12)
+        side = 460
+        view = tk.Canvas(body, width=side * 3 // 2, height=side, bg='#14161d', highlightthickness=0)
+        view.pack(side='left')
+        wait = view.create_text(side * 3 // 4, side // 2, fill=MUTED, font=(FONT, 10), justify='center', width=side,
+                                text='Ouverture du mod…\nÇa peut prendre une minute pour un gros mod.')
+        right = tk.Frame(body, bg=BG, width=270)
+        right.pack(side='left', fill='y', padx=(18, 0))
+        tk.Label(right, text='COULEURS DE LA TENUE', bg=BG, fg=FAINT, font=(FONT, 8, 'bold')).pack(anchor='w')
+        tk.Label(right, text='Clique sur une couleur pour la remplacer.', bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor='w', pady=(0, 8))
+        rows = tk.Frame(right, bg=BG)
+        rows.pack(fill='x')
+        tk.Label(right, text='NOM', bg=BG, fg=FAINT, font=(FONT, 8, 'bold')).pack(anchor='w', pady=(14, 2))
+        name = tk.StringVar(value='Recolor')
+        w._label = name
+        tk.Entry(right, textvariable=name, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat',
+                 font=(FONT, 10)).pack(fill='x', ipady=6)
+        note = tk.Label(right, bg=BG, fg=MUTED, font=(FONT, 9), wraplength=260, justify='left')
+        note.pack(anchor='w', pady=10)
+        hexa = lambda c: '#%02x%02x%02x' % tuple(int(round(v * 255)) for v in c)
+
+        def alive():
+            return not st['gone'] and self.winfo_exists() and w.winfo_exists()
+
+        def closed(e=None):
+            if e is not None and e.widget is not w:
+                return
+            st['gone'] = True
+            if st['job'] is not None and not st['busy']:
+                job, st['job'] = st['job'], None
+                threading.Thread(target=job.close, daemon=True).start()
+        w.bind('<Destroy>', closed)
+
+        def show():
+            """Draw the preview in the background; only the latest colours are shown."""
+            st['after'] = None
+            if st['busy'] or st['job'] is None or not alive():
+                return
+            st['busy'], st['turn'] = True, st['turn'] + 1
+            turn, ch, job = st['turn'], dict(st['changes']), st['job']
+
+            def work():
+                try:
+                    im = job.preview(ch, side)
+                except Exception as ex:
+                    app.write(f'  aperçu : {ex}')
+                    im = None
+
+                def done():
+                    st['busy'] = False
+                    if not alive():
+                        return closed()
+                    if im is not None:
+                        view.delete('all')
+                        w._photo = ImageTk.PhotoImage(im)
+                        view.create_image(0, 0, image=w._photo, anchor='nw')
+                    if ch != st['changes']:
+                        show()
+                app.ui(done)
+            threading.Thread(target=work, daemon=True).start()
+
+        def pick(i):
+            if st['job'] is None:
+                return
+            now = st['changes'].get(i, st['job'].palette[i])
+            new = colorchooser.askcolor(hexa(now), parent=w, title='Nouvelle couleur')[0]
+            if new:
+                change(i, tuple(v / 255 for v in new))
+
+        def change(i, new):
+            if new is None:
+                st['changes'].pop(i, None)
+            else:
+                st['changes'][i] = new
+            draw()
+            show()
+        w._change = change
+
+        def draw():
+            for x in rows.winfo_children():
+                x.destroy()
+            for i, c in enumerate(st['job'].palette):
+                f = tk.Frame(rows, bg=BG)
+                f.pack(fill='x', pady=3)
+                new = st['changes'].get(i)
+                for col, wd in ((c, 6), (new or c, 10)):
+                    s = tk.Label(f, bg=hexa(col), width=wd, height=1, cursor='hand2', highlightthickness=1,
+                                 highlightbackground=ACCENT if new and wd == 10 else LINE)
+                    s.pack(side='left')
+                    s.bind('<Button-1>', lambda e, i=i: pick(i))
+                    if wd == 6:
+                        tk.Label(f, text='→', bg=BG, fg=MUTED, font=(FONT, 10)).pack(side='left', padx=6)
+                if new:
+                    x = tk.Label(f, text='↺', bg=BG, fg=MUTED, font=(FONT, 11), cursor='hand2')
+                    x.pack(side='left', padx=8)
+                    x.bind('<Button-1>', lambda e, i=i: change(i, None))
+            make.set_enabled(bool(st['changes']))
+
+        def create():
+            if st['job'] is None or not st['changes']:
+                return
+            if st['busy']:                        # the preview is being drawn: right after it
+                w.after(150, lambda: alive() and create())
+                return
+            job, ch, label = st['job'], dict(st['changes']), name.get().strip() or 'Recolor'
+            st['busy'] = True
+            make.set_enabled(False)
+            note.configure(text='Fabrication du mod…', fg=GOLD)
+
+            def work():
+                import mr_recolor
+                try:
+                    taken = {os.path.splitext(f)[0].lower() for f in os.listdir(self.mods_dir())}
+                    base = mr_recolor.mod_name(src.base, label, taken)
+                    out = os.path.join(job.tmp, 'pack')
+                    paths = job.build(ch, base, out)
+                    res = (base, out, paths, None)
+                except Exception as ex:
+                    app.write(traceback.format_exc())
+                    res = (None, None, None, str(ex))
+
+                def done():
+                    st['busy'] = False
+                    if not alive():
+                        return closed()
+                    base, out, paths, err = res
+                    if not err:
+                        err = self._install_recolor(o, base, label, out, paths)
+                    if err:
+                        note.configure(text=f'Pas créée : {err}', fg=WARN)
+                        make.set_enabled(True)
+                        return
+                    w.destroy()
+                app.ui(done)
+            threading.Thread(target=work, daemon=True).start()
+        low = tk.Frame(w, bg=BG)
+        low.pack(fill='x', padx=20, pady=(0, 16))
+        make = Button(low, 'Créer', create, width=150, height=38, font_size=10, bg=BG)
+        make.pack(side='right')
+        make.set_enabled(False)
+        w._create = create
+        Button(low, 'Annuler', w.destroy, primary=False, width=110, height=38, font_size=10, bg=BG).pack(side='right', padx=8)
+        files, paks, oodle = dict(src.files), app.paks_var.get(), app.oodle_dll()
+
+        def opened(job, err):
+            if job is not None:
+                st['job'] = job
+            if not alive():
+                return closed()
+            if err or not job.palette:
+                view.itemconfigure(wait, text=f'Ce mod n\'a pas pu être ouvert :\n{err}' if err else
+                                   'Ce mod n\'a pas ses propres images de couleur : il utilise celles du jeu.\n'
+                                   'Il ne peut pas être recoloré ici.')
+                return
+            view.itemconfigure(wait, text='Préparation de l\'aperçu 3D…')
+            draw()
+            st['busy'] = True
+
+            def model():
+                try:
+                    job.load_model()
+                except Exception as ex:
+                    app.write(f'  aperçu 3D : {ex}')
+
+                def done():
+                    st['busy'] = False
+                    if not alive():
+                        return closed()
+                    m = job.model
+                    if m is None:
+                        note.configure(text='Pas d\'aperçu 3D pour ce mod : ses images sont montrées à la place.')
+                    elif m[3].mean() < .97:
+                        note.configure(text='Certaines parties utilisent les images du jeu : elles gardent leurs couleurs.')
+                    show()
+                app.ui(done)
+            threading.Thread(target=model, daemon=True).start()
+
+        def load():
+            import mr_recolor
+            try:
+                job, err = mr_recolor.Job(app.retoc, paks, oodle, files, src.base, log=lambda *a: None), None
+            except Exception as ex:
+                app.write(traceback.format_exc())
+                job, err = None, str(ex) or type(ex).__name__
+            app.ui(lambda: opened(job, err))
+        threading.Thread(target=load, daemon=True).start()
+
+    def _install_recolor(self, o, base, label, folder, paths):
+        """Put a new recolour in ~mods, tied to its outfit and ticked. Returns an error text or None."""
+        s, mods = self.app.settings, self.mods_dir()
+        on = mr_manage.worn(self.entries, o)
+        same = [a for a in o.linked + o.options + o.colors if set(a.paths) & set(paths)]    # one set of colours at a time
+        try:
+            if on:
+                for a in same:
+                    mr_manage.set_enabled(a, False)
+            for ext in ('.ucas', '.utoc', '.pak'):                 # the .pak last: without it the game ignores the mod
+                dst = os.path.join(mods, base + (ext if on or ext != '.pak' else '.bak_repak'))
+                if os.path.exists(dst):
+                    return f'{os.path.basename(dst)} existe déjà'
+                shutil.copyfile(os.path.join(folder, base + ext), dst)
+        except mr_manage.ModLocked:
+            return 'le jeu est ouvert et bloque les fichiers. Ferme Marvel Rivals puis réessaie.'
+        except (core.RetargetError, OSError) as ex:
+            return str(ex)
+        s.setdefault('mod_labels', {})[base] = label
+        s.setdefault('links', {})[base] = [o.key]
+        if not on:
+            want, off = s.setdefault('links_on', {}), {a.base for a in same}
+            want[o.key] = [b for b in want.get(o.key, []) if b not in off] + [base]
+        self.app.save_settings()
+        self.changed = True
+        self.app.status_var.set(f'Recoloration « {label} » créée' + (' et activée' if on else ' : porte la tenue pour la voir'))
+        self.scan(force=True)
+        return None
 
     # ------------------------------------------------------------ mods tied to an outfit by hand
     def _tick_waiting(self, a, o, clash):
@@ -3126,6 +3361,8 @@ class ModsManager(tk.Frame):
         e = getattr(o, 'entry', None)
         m.add_command(label='✎  Renommer…', command=lambda: self.rename(e) if e else self.rename_outfit(o))
         m.add_command(label='🏷  Tags…', command=lambda: self.tags_dialog(o.key))
+        if o.wear is not None and not getattr(o, 'recolor', True):
+            m.add_command(label='🎨  Créer une recoloration…', command=lambda: self.recolor_dialog(o))
         if o.wear is not None:
             m.add_separator()
             if mr_manage.worn(self.entries, o):
