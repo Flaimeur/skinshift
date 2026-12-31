@@ -2187,6 +2187,8 @@ class ModsManager(tk.Frame):
                 and not (x == '.pak' and any(k in a.files for k in mr_manage.OFF_EXTS)))
         if a.error:
             return 'contenu illisible par SkinShift'
+        if a.empty:
+            return '⚠ vide : ce mod ne contient aucun fichier, il ne fait rien. Retélécharge-le'
         return 'plusieurs héros' if a.skins else {'interface': 'interface'}.get(a.kind, 'effets et divers')
 
     def _draw_leftovers(self, title, why, items, detail, y, W):

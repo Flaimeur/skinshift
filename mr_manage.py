@@ -91,6 +91,13 @@ class Entry:
         return hs[0] if len(hs) == 1 else '' if hs else self.hint
 
     @property
+    def empty(self) -> bool:
+        """Packed with nothing inside: no file in the container, and a .pak that is only a header."""
+        pak = next((p for x, p in self.files.items() if x == '.pak' or x in OFF_EXTS), '')
+        return (self.complete and not self.legacy and not self.error and not self.paths
+                and os.path.exists(pak) and os.path.getsize(pak) < 1024)
+
+    @property
     def size(self) -> int:
         return sum(os.path.getsize(p) for p in self.files.values() if os.path.exists(p))
 
