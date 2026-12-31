@@ -1950,10 +1950,19 @@ class ModsManager(tk.Frame):
         heroes = sorted(set(outs) | set(extras) | set(off), key=lambda h: self.app.hero_name(h).lower())
         W, gap, cols, cw = self._layout()
         y, shown = 0, 0
+
+        def hero_words(o):
+            """What a search finds this outfit by: its form's name (Darkchylde) for a hero with two bodies."""
+            forms, name = mr_manage.FORMS.get(o.hero), self.app.hero_name(o.hero)
+            if not forms:
+                return name
+            f = mr_manage.form_of(o)
+            own = ' '.join(forms if f is None else [forms[f]])
+            return own if any(q in x.lower() for x in forms) else f'{name} {own}'    # "cloak": not Dagger's
         for hero in heroes:
             favs = self.favs()
             lst = [o for o in outs.get(hero, [])
-                   if (not q or q in (self.outfit_name(o) + ' ' + o.key + ' ' + self.app.hero_name(hero) + ' '
+                   if (not q or q in (self.outfit_name(o) + ' ' + o.key + ' ' + hero_words(o) + ' '
                                       + ' '.join(self.tags_of(o.key))).lower())
                    and (not self.only_fav or o.key in favs) and self._tag_ok(o.key)]
             lst.sort(key=lambda o: o.key not in favs)          # favourites first (stable: original order kept)
@@ -1966,13 +1975,17 @@ class ModsManager(tk.Frame):
                 continue
             shown += 1
             y = self._draw_hero_head(hero, lst, y + int(14 * s), W, bool(no_skin)) + int(8 * s)
-            for r in range(0, len(lst), cols):
-                drawn = [self._draw_outfit(o, k * (cw + gap), y, cw) for k, o in enumerate(lst[r:r + cols])]
-                h = max(d[1] for d in drawn)
-                for bg, _ in drawn:                       # cards of a row share its height
-                    x0, y0, x1, _ = self.list.canvas.coords(bg)
-                    self.list.canvas.coords(bg, x0, y0, x1, y + h)
-                y += h + gap
+            for title, part in self._by_form(hero, lst):
+                if title:
+                    t = ink.text(0, y + int(4 * s), f'{title}  ({len(part)})', (FONT_TITLE, 11), GOLD)
+                    y = ink.bottom(t) + int(6 * s)
+                for r in range(0, len(part), cols):
+                    drawn = [self._draw_outfit(o, k * (cw + gap), y, cw) for k, o in enumerate(part[r:r + cols])]
+                    h = max(d[1] for d in drawn)
+                    for bg, _ in drawn:                       # cards of a row share its height
+                        x0, y0, x1, _ = self.list.canvas.coords(bg)
+                        self.list.canvas.coords(bg, x0, y0, x1, y + h)
+                    y += h + gap
             if ex:
                 y = self._draw_extras(ex, y, W) + int(6 * s)
             if no_skin:
@@ -2007,6 +2020,15 @@ class ModsManager(tk.Frame):
         if self.app.settings.get('auto_move', True):
             self.after(800, self._auto_move)
 
+    @staticmethod
+    def _by_form(hero, lst):
+        """[(title, outfits)]: apart for each form of a hero with two bodies (Magik / Darkchylde)."""
+        forms = mr_manage.FORMS.get(hero)
+        if not forms:
+            return [('', lst)]
+        parts = [(forms[0].upper(), 0), (forms[1].upper(), 1), ('LES DEUX FORMES', None)]
+        return [(t, part) for t, f in parts if (part := [o for o in lst if mr_manage.form_of(o) == f])]
+
     def _draw_hero_head(self, hero, lst, y, W, recolors=False):
         ink, s = self.ink, self.app.scale
         pic = self.app.img.get(self.app.assets.hero_pic(hero), 34, 8, self.app.hero_name(hero))
@@ -2014,7 +2036,9 @@ class ModsManager(tk.Frame):
         ph = pic.height()
         t = ink.text(44, y + ph / 2, self.app.hero_name(hero).upper(), (FONT_TITLE, 14), TEXT, anchor='w')
         ink.text(self.list.canvas.bbox(t)[2] + 12, y + ph / 2,
-                 f'{len(lst)} tenue(s)  ·  une portée par skin (clic droit › Activer en plus pour en cumuler)' if lst
+                 f'{len(lst)} tenue(s)  ·  une par forme : {" et ".join(mr_manage.FORMS[hero])} se portent ensemble'
+                 if lst and hero in mr_manage.FORMS
+                 else f'{len(lst)} tenue(s)  ·  une portée par skin (clic droit › Activer en plus pour en cumuler)' if lst
                  else 'pas de tenue, seulement des recolorations' if recolors else 'pas de tenue, seulement des extras',
                  (FONT, 9), MUTED, anchor='w')
         known = hero in self.app.settings.get('owned_skins', {})

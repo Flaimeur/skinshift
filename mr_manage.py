@@ -717,6 +717,25 @@ def outfits(entries: dict[str, Entry], owned: dict | None = None):
     return outs, extras, unusable, orphans
 
 
+# heroes with two bodies: the game numbers them hero + 0 / 1 (Meshes/10290/SK_10290_1029001 is Magik)
+FORMS = {'1029': ('Magik', 'Darkchylde'), '1025': ('Dagger', 'Cloak')}
+_FORM_WORDS = {'1029': (r'magik', r'dark_?ch[iy]ld'), '1025': (r'dagger', r'cloak')}
+
+
+def form_of(o: Outfit) -> int | None:
+    """0 or 1: the only form of a two-bodied hero this outfit changes. None: both, or not known."""
+    if o.hero not in FORMS or o.wear is None:
+        return None
+    paths = [p for f in o.files for p in f.paths]
+    num = re.compile(rf'(?<!\d){o.hero}([01])(?!\d)')
+    for some in ([p for p in paths if '/Meshes/' in p], paths):        # its models tell best, then its textures
+        found = {int(x) for p in some for x in num.findall(p)}
+        if found:
+            return found.pop() if len(found) == 1 else None
+    first, second = (bool(re.search(w, o.key, re.I)) for w in _FORM_WORDS[o.hero])
+    return 1 if second else 0 if first else None
+
+
 def main_skin(e: Entry) -> str:
     """The skin most of a mod's files belong to."""
     from collections import Counter

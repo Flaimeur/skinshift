@@ -22,6 +22,7 @@ of the same hero, for example the default skin, and creates a new small mod for 
   - Wwise voice and sound banks, which you can play and export as WAV;
   - materials and data files (references, names, `.locres`, `.json`…).
 - **My outfits** (👗 Mes tenues, the home tab): your mods as outfits you can wear, grouped by hero.
+  - Heroes with two bodies are split by form (Magik / Darkchylde, Dagger / Cloak); searching a form's name finds only its mods.
   - One card per outfit, with a picture: a 3D render of the mod (made in the background, in a separate low-priority
     process, never while the game runs), the screenshots shipped with the mod, or your own pictures (several per
     outfit, with ‹ › arrows; paste a screenshot from the clipboard).
