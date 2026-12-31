@@ -20,6 +20,7 @@ import mr_pak
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, 'cache')
 CACHE_VERSION = 1
+NAMES_VERSION = 2          # raise it when the names are read differently: only they are read again
 LANGS = ('fr', 'en')
 
 
@@ -74,6 +75,7 @@ def _locres(paks: str, oodle: str, lang: str) -> dict:
 
 
 ITEM_RE = re.compile(r'^MarvelItemTable_(?:[a-z]{1,3})?(\d{4}|\d{7})_ItemName$')
+HERO_RE = re.compile(r'^UIHeroTable_(\d{4})0_HeroBasic_TName$')     # the hero list: has those the item table forgets
 
 
 def _nice(v: str) -> str:
@@ -89,8 +91,11 @@ def build_names(paks: str, oodle: str, log=print) -> dict:
         except Exception as e:
             log(f'  noms ({lang}) : {e}')
             continue
-        lh, ls = {}, {}
+        lh, ls, more = {}, {}, {}
         for (ns, k), v in loc.items():
+            m = HERO_RE.match(k)
+            if m and v.strip():
+                more[m.group(1)] = _nice(v)
             m = ITEM_RE.match(k)
             if not m or not ns.startswith('123_Customize_') or not v.strip():
                 continue
@@ -98,8 +103,8 @@ def build_names(paks: str, oodle: str, log=print) -> dict:
             d = lh if len(i) == 4 else ls
             if k.startswith('MarvelItemTable_' + i) or i not in d:  # plain key wins over prefixed variants (ps…)
                 d[i] = _nice(v)
-        heroes.update(lh); skins.update(ls)
-    return {'heroes': heroes, 'skins': skins}
+        heroes.update({**more, **lh}); skins.update(ls)
+    return {'v': NAMES_VERSION, 'heroes': heroes, 'skins': skins}
 
 
 # --------------------------------------------------------------------------- pictures
@@ -207,8 +212,15 @@ class Assets:
     def is_current(paks: str) -> bool:
         try:
             names = json.load(open(os.path.join(CACHE, 'names.json'), encoding='utf-8'))
-            if not names.get('heroes'):      # an earlier build could not read the names: try again
+            if not names.get('heroes') or names.get('v') != NAMES_VERSION:   # not readable then, or read the old way
                 return False
+            return Assets._pictures_current(paks)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _pictures_current(paks: str) -> bool:
+        try:
             return json.load(open(os.path.join(CACHE, 'stamp.json'), encoding='utf-8')).get('stamp') == game_stamp(paks)
         except Exception:
             return False
@@ -216,9 +228,10 @@ class Assets:
     def build(self, retoc, paks: str, oodle: str, log=print):
         os.makedirs(CACHE, exist_ok=True)
         # pictures first: on a fresh install, retoc's first run is what fetches the Oodle DLL the names need
-        log('Extraction des portraits…')
-        n = build_pictures(retoc, paks, log)
-        log(f'  {n} images.')
+        if not (self.heroes and self._pictures_current(paks)):       # else only the names are to be read again
+            log('Extraction des portraits…')
+            n = build_pictures(retoc, paks, log)
+            log(f'  {n} images.')
         log('Lecture des noms des héros et des skins…')
         names = build_names(paks, oodle, log)
         if names['heroes'] or not self.heroes:     # never replace good names by an empty list

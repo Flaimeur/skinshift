@@ -15,7 +15,7 @@ import mr_thumbs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = ('app.pyw', 'skinshift.exe')
-PERSONAL = ('fav_outfits', 'owned_skins', 'outfit_names', 'mod_labels', 'tags', 'packs')
+PERSONAL = ('fav_outfits', 'owned_skins', 'outfit_names', 'mod_labels', 'tags', 'packs', 'links')
 SKIP = {'node_modules', '__pycache__', '.git', 'appdata', 'cache', 'work', 'windows', '$recycle.bin', 'steamapps',
         'program files', 'program files (x86)', 'programdata', 'system volume information'}
 

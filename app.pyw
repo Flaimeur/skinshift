@@ -83,7 +83,7 @@ def pretty_mod_name(base: str) -> str:
 ICONS = {
     '⚙': 0xE713, '🔍': 0xE721, '⌕': 0xE721, '📁': 0xE8B7, '⟳': 0xE72C, '↺': 0xE72C, '⟲': 0xE72C, '＋': 0xE710,
     '📦': 0xE7B8, '▶': 0xE768, '⚠': 0xE7BA, '☆': 0xE734, '★': 0xE735, '✎': 0xE70F, '🖼': 0xE91B, '⋯': 0xE712,
-    '✓': 0xE73E, '✔': 0xE73E, '🏷': 0xE8EC, '🗑': 0xE74D, '💾': 0xE74E, '⇄': 0xE8AB, '⏳': 0xE823, '📋': 0xE77F,
+    '✓': 0xE73E, '✔': 0xE73E, '🏷': 0xE8EC, '🗑': 0xE74D, '🔗': 0xE71B, '💾': 0xE74E, '⇄': 0xE8AB, '⏳': 0xE823, '📋': 0xE77F,
     '📄': 0xE8A5, '🔊': 0xE767, '➜': 0xE72A, '✕': 0xE711, '🎨': 0xE790, '👗': 0xE771, '👕': 0xE77B, '🎽': 0xE716,
     '☑': 0xE73A, '☐': 0xE739,
 }
@@ -1925,11 +1925,14 @@ class ModsManager(tk.Frame):
         if abs(e.width - getattr(self, '_drawn_w', 0)) > 8:
             self.fill()
 
+    def _outfits(self):
+        return mr_manage.outfits(self.entries, self.app.settings.get('owned_skins', {}), self.app.settings.get('links', {}))
+
     def fill_outfits(self):
         keep = self._begin_draw()
         self._chips()
         ink, s = self.ink, self.app.scale
-        outs, extras, unusable, orphans = mr_manage.outfits(self.entries, self.app.settings.get('owned_skins', {}))
+        outs, extras, unusable, orphans = self._outfits()
         self.outs = outs
         q = self.q_var.get().strip().lower()
         others = extras.pop('', [])
@@ -2156,7 +2159,13 @@ class ModsManager(tk.Frame):
             t = ink.text(bx, cy + 4, 'OPTIONS', (FONT, 7, 'bold'), FAINT)
             cy = ink.bottom(t) + 2
             for a in o.options:
-                cy = self._draw_option(bx, cy, bw, a, o.options, mr_manage.explain(a.base) or self.app.mod_label(a.base))
+                cy = self._draw_option(bx, cy, bw, a, o.options, mr_manage.explain(a.base) or self.app.mod_label(a.base),
+                                       trash=True)
+        if o.linked:
+            t = ink.text(bx, cy + 4, 'RELIÉS À LA MAIN', (FONT, 7, 'bold'), FAINT)
+            cy = ink.bottom(t) + 2
+            for a in o.linked:
+                cy = self._draw_option(bx, cy, bw, a, o.linked, self.app.mod_label(a.base), trash=True, outfit=o)
         if o.colors:
             key = o.key
             open_ = key in self.show_colors
@@ -2166,24 +2175,36 @@ class ModsManager(tk.Frame):
             cy = ink.bottom(t) + 2
             if open_:
                 for a in o.colors:
-                    cy = self._draw_option(bx, cy, bw, a, o.colors, self.app.mod_label(a.base))
+                    cy = self._draw_option(bx, cy, bw, a, o.colors, self.app.mod_label(a.base), trash=True)
         return bg, cy + 10 - y
 
-    def _draw_option(self, x, y, w, a, pool, text, trash=False):
-        """Checkbox line of an option; returns the y below it. trash: with a bin icon after the text."""
+    def _draw_option(self, x, y, w, a, pool, text, trash=False, link=False, outfit=None):
+        """Checkbox line of an option; returns the y below it. trash: with a bin icon after the text, link: with a
+        chain icon to tie it to an outfit. outfit: the one it is tied to (ticked = goes on with it)."""
         c, ink = self.list.canvas, self.ink
         bp = _font_px(c, (FONT, 12))
-        box = ink.icon(x, y + 1, '☑' if a.enabled else '☐', bp, ACCENT if a.enabled else MUTED)
-        room = bp + 14 if trash else 0
-        lbl = ink.text(x + bp + 8, y + 2, text, (FONT, 9), TEXT if a.enabled else MUTED, width=max(80, w - bp - 8 - room))
+        waits = outfit is not None and not mr_manage.worn(self.entries, outfit)
+        ticked = a.base in self.app.settings.get('links_on', {}).get(outfit.key, []) if waits else a.enabled
+        box = ink.icon(x, y + 1, '☑' if ticked else '☐', bp, ACCENT if ticked else MUTED)
+        room = (bp + 14) * (trash + link)
+        lbl = ink.text(x + bp + 8, y + 2, text, (FONT, 9), TEXT if ticked else MUTED, width=max(80, w - bp - 8 - room))
         clash = mr_manage.option_clashes(self.entries, a, pool)
         tip = (f'Une seule à la fois avec : {", ".join(self.app.mod_label(b.base) for b in clash)}' if clash else '') or a.base
+        if waits:
+            tip += '\nS\'active quand tu portes cette tenue'
         menu = lambda e: self._option_menu(a, e)
-        ink.bind([box, lbl], click=lambda e: self.set_option(a, not a.enabled, clash), menu=menu, tip=tip)
+        click = (lambda e: self._tick_waiting(a, outfit, clash)) if waits else (lambda e: self.set_option(a, not a.enabled, clash))
+        ink.bind([box, lbl], click=click, menu=menu, tip=tip)
+        ix = c.bbox(lbl)[2] + 14
+        if link:
+            ch = ink.icon(ix, y + 1, '🔗', bp, FAINT)
+            ink.bind([ch], click=lambda e: self.link_dialog(a), menu=menu, tip='Relier à une tenue de ton choix')
+            ix += bp + 14
         if trash:
-            can = ink.icon(c.bbox(lbl)[2] + 14, y + 1, '🗑', bp, FAINT)
+            can = ink.icon(ix, y + 1, '🗑', bp, FAINT)
             ink.bind([can], click=lambda e: self.delete_item(a), menu=menu, tip='Supprimer ce mod (vers la Corbeille)')
-        self.opt_rows.setdefault(a.base, []).append((box, lbl, bp))
+        if not waits:
+            self.opt_rows.setdefault(a.base, []).append((box, lbl, bp))
         return max(ink.bottom(lbl), y + bp + 2) + 3
 
     def _option_menu(self, a, event):
@@ -2191,9 +2212,121 @@ class ModsManager(tk.Frame):
                     font=(FONT, 10))
         m.add_command(label='✎  Renommer…', command=lambda: self.rename(a))
         m.add_command(label='🔍  Voir le contenu du mod', command=lambda: self.app.open_explorer(a.base))
+        if not a.mesh_skins:
+            m.add_command(label='🔗  Relier à une tenue…', command=lambda: self.link_dialog(a))
+            if self.app.settings.get('links', {}).get(a.base):
+                m.add_command(label='✕  Ne plus relier', command=lambda: self.set_links(a, []))
         m.add_separator()
         m.add_command(label='🗑  Supprimer (vers la Corbeille)…', command=lambda: self.delete_item(a))
         m.tk_popup(event.x_root, event.y_root)
+
+    # ------------------------------------------------------------ mods tied to an outfit by hand
+    def _tick_waiting(self, a, o, clash):
+        """Tick a tied mod of an outfit that is not worn: no file changes, it goes on with the outfit."""
+        want = self.app.settings.setdefault('links_on', {})
+        cur = want.get(o.key, [])
+        want[o.key] = ([b for b in cur if b != a.base] if a.base in cur
+                       else [b for b in cur if b not in {x.base for x in clash}] + [a.base])
+        self.app.save_settings()
+        self.fill()
+
+    def _with_links(self, fn, fresh=()):
+        """Run a change of outfits, then switch the mods tied by hand off and on with their outfits.
+        fresh: outfits to treat as just put on (something was tied to them)."""
+        outs = self._outfits()[0]
+        before = {k: v for k, v in mr_manage.worn_links(self.entries, outs).items() if k not in fresh}
+        res = fn()
+        want = self.app.settings.setdefault('links_on', {})
+        try:
+            done = mr_manage.follow_links(self.entries, outs, before, want)
+        finally:
+            self.app.save_settings()
+        if done:
+            self.app.write(f'Mes mods : accessoires reliés, changés avec la tenue : {", ".join(done)}')
+        return res
+
+    def set_links(self, a, keys):
+        """Tie a mod to these outfits (none: back at its usual place)."""
+        links, want = self.app.settings.setdefault('links', {}), self.app.settings.setdefault('links_on', {})
+        fresh = [k for k in keys if k not in links.get(a.base, [])]
+        by_key = {o.key: o for lst in self._outfits()[0].values() for o in lst}
+        for k in fresh:                      # ticked at once, unless another tied mod already does the same job there
+            o = by_key.get(k)
+            rivals = mr_manage.option_clashes(self.entries, a, o.linked) if o else []
+            if not any(b.base in want.get(k, []) or (b.enabled and mr_manage.worn(self.entries, o)) for b in rivals):
+                want[k] = [b for b in want.get(k, []) if b != a.base] + [a.base]
+        if keys:
+            links[a.base] = list(keys)
+        else:
+            links.pop(a.base, None)
+        for k in list(want):
+            if k not in keys:
+                want[k] = [b for b in want[k] if b != a.base]
+        self.app.save_settings()
+        self._guard(lambda: self._with_links(lambda: None, fresh))
+        mr_manage.find_conflicts(self.entries)
+        name = self.app.mod_label(a.base)
+        self.app.status_var.set(f'« {name} » relié à {len(keys)} tenue(s)' if keys else f'« {name} » n\'est plus relié')
+        self.fill()
+
+    def link_dialog(self, a):
+        """Choose the outfits a mod goes with."""
+        app, outs = self.app, self.outs
+        heroes = {a.hero} if a.hero in outs else {h for h, _ in a.skins} & set(outs) or set(outs)
+        pool = sorted((o for h in heroes for o in outs[h] if o.key != a.base),
+                      key=lambda o: (app.hero_name(o.hero).lower(), self.outfit_name(o).lower()))
+        sel = {k for k in app.settings.get('links', {}).get(a.base, []) if any(o.key == k for o in pool)}
+        w = self._link_win = tk.Toplevel(self)
+        w.title(f'{APP_NAME} — relier à une tenue')
+        w.configure(bg=BG)
+        w.transient(self.winfo_toplevel())
+        w.after(10, lambda: App._dark_titlebar(w))
+        tk.Label(w, text='RELIER À UNE TENUE', bg=BG, fg=TEXT, font=(FONT_TITLE, 14)).pack(anchor='w', padx=20, pady=(16, 2))
+        tk.Label(w, text=f'« {app.mod_label(a.base)} » s\'activera et se désactivera avec les tenues choisies.',
+                 bg=BG, fg=MUTED, font=(FONT, 9), wraplength=520, justify='left').pack(anchor='w', padx=20)
+        var = tk.StringVar()
+        ent = tk.Entry(w, textvariable=var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat', font=(FONT, 10))
+        ent.pack(fill='x', padx=20, pady=(12, 6), ipady=6)
+        box = tk.Frame(w, bg=BG)
+        box.pack(fill='both', expand=True, padx=20)
+        bar = tk.Scrollbar(box)
+        bar.pack(side='right', fill='y')
+        lb = tk.Listbox(box, bg=CARD, fg=TEXT, selectbackground=CARD_HOVER, selectforeground=TEXT, relief='flat', bd=0,
+                        highlightthickness=0, activestyle='none', font=(FONT, 10), width=62, height=16, yscrollcommand=bar.set)
+        lb.pack(side='left', fill='both', expand=True)
+        bar.configure(command=lb.yview)
+        rows = []
+
+        def draw(*_):
+            top = lb.yview()[0]
+            q = var.get().strip().lower()
+            rows[:] = [o for o in pool if q in f'{app.hero_name(o.hero)} {self.outfit_name(o)} {o.key}'.lower()]
+            lb.delete(0, 'end')
+            for i, o in enumerate(rows):
+                hero = f'{app.hero_name(o.hero)} · ' if len(heroes) > 1 else ''
+                lb.insert('end', f'  {"✓" if o.key in sel else "　"}  {hero}{self.outfit_name(o)}   (sur : {app.skin_label(o.skin)})')
+                lb.itemconfigure(i, fg=OK if o.key in sel else TEXT)
+            lb.yview_moveto(top)
+
+        def click(e):
+            i = lb.nearest(e.y)
+            if 0 <= i < len(rows) and lb.bbox(i) and e.y <= sum(lb.bbox(i)[1::2]):
+                sel.symmetric_difference_update({rows[i].key})
+                draw()
+            return 'break'
+        lb.bind('<Button-1>', click)
+        var.trace_add('write', draw)
+        draw()
+
+        def save():
+            w.destroy()
+            self.set_links(a, [o.key for o in pool if o.key in sel])
+        low = tk.Frame(w, bg=BG)
+        low.pack(fill='x', padx=20, pady=16)
+        Button(low, 'Enregistrer', save, width=150, height=38, font_size=10, bg=BG).pack(side='right')
+        Button(low, 'Annuler', w.destroy, primary=False, width=110, height=38, font_size=10, bg=BG).pack(side='right', padx=8)
+        w._save, w._sel, w._rows, w._draw = save, sel, rows, draw
+        ent.focus_set()
 
     def zoom_picture(self, o):
         g = self.gallery(o)
@@ -2218,7 +2351,7 @@ class ModsManager(tk.Frame):
         t = ink.text(12, y + 8, 'ACCESSOIRES ET EXTRAS (peluche, icônes, effets…) : avec n\'importe quelle tenue', (FONT, 7, 'bold'), FAINT)
         cy = ink.bottom(t) + 4
         for a in items:
-            cy = self._draw_option(12, cy, W - 24, a, items, self.app.mod_label(a.base), trash=True)
+            cy = self._draw_option(12, cy, W - 24, a, items, self.app.mod_label(a.base), trash=True, link=True)
         c.coords(bg, 0, y, W, cy + 6)
         return cy + 6
 
@@ -2246,7 +2379,7 @@ class ModsManager(tk.Frame):
             hero = self.app.hero_name(a.hero) if a.hero else ''
             name = self.app.mod_label(a.base)
             name = name if not hero or name.lower().startswith(hero.lower()) else f'{hero} · {name}'
-            cy = self._draw_option(12, cy, W - 24, a, items, f'{name}  —  {detail(a)}', trash=True)
+            cy = self._draw_option(12, cy, W - 24, a, items, f'{name}  —  {detail(a)}', trash=True, link=True)
         c.coords(bg, 0, top, W, cy + 6)
         return cy + 6
 
@@ -2343,7 +2476,7 @@ class ModsManager(tk.Frame):
         """Other switched-on mods that also replace this outfit's 3D models."""
         if o.wear is None or o.recolor:
             return []
-        fam = {x.base for x in o.files} | {a.base for a in o.options}
+        fam = {x.base for x in o.files} | {a.base for a in o.options + o.linked}
         for x in list(o.files):           # mods this outfit needs (it takes their materials) are on on purpose
             fam |= set(x.needs)
             m = mr_manage.main_of(self.entries, x)
@@ -2421,7 +2554,7 @@ class ModsManager(tk.Frame):
 
     def _owned_result(self, hero):
         """What choosing the owned skins of a hero leads to, in one line."""
-        outs, _, unusable, _ = mr_manage.outfits(self.entries, self.app.settings.get('owned_skins', {}))
+        outs, _, unusable, _ = self._outfits()
         n = sum(o.locked for o in outs.get(hero, []))
         k = sum(a.skins and sorted(a.skins)[0][0] == hero for a in unusable)
         auto = self.app.settings.get('auto_move', True)
@@ -2490,6 +2623,9 @@ class ModsManager(tk.Frame):
                         d = app.settings.get(k, {})
                         if o.key in d:
                             d[new] = d[o.key]
+                    for to in app.settings.get('links', {}).values():
+                        if o.key in to and new not in to:
+                            to.append(new)
                     if o.key in self.favs():
                         app.settings['fav_outfits'] = sorted(self.favs() | {new})
                     app.save_settings()
@@ -2654,7 +2790,10 @@ class ModsManager(tk.Frame):
             if ans:
                 gone.append(main)
                 lines += ['', f'Avec son mod d\'origine : {self.app.mod_label(main.base)}']
-        extra = [a for a in addons if a not in gone]
+        dead = {x.base for x in gone}                # tied by hand to another outfit: it stays
+        links = self.app.settings.get('links', {})
+        kept = lambda a: any(k not in dead and (k in es or k.startswith('vanilla:')) for k in links.get(a.base, []))
+        extra = [a for a in addons if a not in gone and not kept(a)]
         if extra:
             lines += ['', 'Ses options seront supprimées aussi :'] + [f'  • {self.app.mod_label(a.base)}' for a in extra]
             gone += extra
@@ -2668,6 +2807,8 @@ class ModsManager(tk.Frame):
             for b in keys:
                 s.get(k, {}).pop(b, None)
         s['fav_outfits'] = [f for f in s.get('fav_outfits', []) if f.removeprefix('mod:') not in keys]
+        for k in ('links', 'links_on'):              # tied mods, and what they were tied to
+            s[k] = {b: left for b, v in s.get(k, {}).items() if b not in keys and (left := [x for x in v if x not in keys])}
         for pk in s.get('packs', {}).values():
             pk[:] = [b for b in pk if b not in keys]
         self.app.save_settings()
@@ -3041,14 +3182,14 @@ class ModsManager(tk.Frame):
                 APP_NAME, 'Ce mod a été fait pour une version bien plus ancienne du jeu : il fait planter Marvel Rivals.'
                 '\n\nL\'activer quand même ?', icon='warning', parent=self):
             return
-        on = self._guard(lambda: mr_manage.wear_also(self.entries, o))
+        on = self._guard(lambda: self._with_links(lambda: mr_manage.wear_also(self.entries, o)))
         if on is not None:
             self.app.write(f'Mes mods : « {self.outfit_name(o)} » activée en plus ; activés : {", ".join(on) or "aucun"}')
         mr_manage.find_conflicts(self.entries)
         self.refresh_hero(o.hero)
 
     def take_off(self, o):
-        off = self._guard(lambda: mr_manage.take_off(self.entries, o))
+        off = self._guard(lambda: self._with_links(lambda: mr_manage.take_off(self.entries, o)))
         if off is not None:
             self.app.write(f'Mes mods : « {self.outfit_name(o)} » retirée ; désactivés : {", ".join(off) or "aucun"}')
         mr_manage.find_conflicts(self.entries)
@@ -3059,7 +3200,7 @@ class ModsManager(tk.Frame):
                 APP_NAME, 'Ce mod a été fait pour une version bien plus ancienne du jeu (Unreal Engine 4) : '
                 'ses modèles 3D font planter Marvel Rivals.\n\nLe porter quand même ?', icon='warning', parent=self):
             return
-        off = self._guard(lambda: mr_manage.wear(self.entries, o))
+        off = self._guard(lambda: self._with_links(lambda: mr_manage.wear(self.entries, o)))
         if off is not None:
             self.app.write(f'Mes mods : tenue « {self.outfit_name(o)} » portée ; désactivés : {", ".join(off) or "aucun"}')
         mr_manage.find_conflicts(self.entries)

@@ -29,6 +29,7 @@ of the same hero, for example the default skin, and creates a new small mod for 
   - **Wear** switches the outfit on with what it needs (the original mod a moved version relies on) and switches off
     the other outfits of the same skin. Add-ons (physics, sweat, colour variants…) are checkboxes explained in plain
     words; add-ons that replace the same files are mutually exclusive.
+  - Tie an accessory or effect to the outfits of your choice (chain icon, or right-click): it goes on and off with them.
   - Favourites, custom names, accessories (items that work with any outfit) and mods you cannot use are shown apart.
   - **Your skins**: tick the skins you own per hero. A mod made for a skin you don't own is moved onto your base skin
     automatically (installed switched off), and a card warns when two active mods change the same skin.

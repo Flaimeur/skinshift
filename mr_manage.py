@@ -616,6 +616,7 @@ class Outfit:
     main: Entry | None = None      # original mod the moved version relies on
     options: list = field(default_factory=list)   # add-ons of this outfit
     colors: list = field(default_factory=list)    # texture-only mods that may recolour it (untested)
+    linked: list = field(default_factory=list)    # mods the player tied to this outfit by hand
     recolor: bool = False          # wear is a texture-only mod made for this very skin (custom colours)
     locked: bool = False           # made for a skin the player does not own: it never shows in game as is
 
@@ -639,12 +640,13 @@ def owns(owned: dict | None, hero: str, skin: str) -> bool:
     return skin == base_skin(hero) or skin in owned[hero]
 
 
-def outfits(entries: dict[str, Entry], owned: dict | None = None):
+def outfits(entries: dict[str, Entry], owned: dict | None = None, links: dict | None = None):
     """(outfits by hero, extras by hero, unusable, orphans): the mods arranged the way a player thinks about them.
     owned: hero -> skins the player has (the base skin always counts); None = don't check.
     unusable: colours of a skin the player said they do not have, with no outfit to put them on.
     orphans: [(add-on, start of the missing main mod's name or '')].
-    Mods that fit nowhere else are extras of their hero (effects, icons…), or under '' without a clear hero."""
+    Mods that fit nowhere else are extras of their hero (effects, icons…), or under '' without a clear hero.
+    links: mod -> keys of the outfits the player tied it to; it shows with them only."""
     es = [e for e in entries.values() if e.complete]
     moved = {main_of(entries, e).base for e in es if main_of(entries, e)}
     outs: dict[str, list[Outfit]] = {}
@@ -717,7 +719,59 @@ def outfits(entries: dict[str, Entry], owned: dict | None = None):
     for e in entries.values():
         if e.base not in shown and not e.audio and e.base not in moved:         # sounds have their own page
             extras.setdefault(e.hero, []).append(e)
-    return outs, extras, unusable, orphans
+    by_key = {o.key: o for lst in outs.values() for o in lst}
+    for base, keys in (links or {}).items():
+        a = entries.get(base)
+        to = [by_key[k] for k in keys if k in by_key and k != base]
+        if a is None or not a.complete or a.mesh_skins or not to:
+            continue                      # its outfits are gone: it is back at its usual place
+        for lst in [o.options for o in by_key.values()] + [o.colors for o in by_key.values()] + [unusable] + list(extras.values()):
+            lst[:] = [x for x in lst if x is not a]
+        orphans[:] = [x for x in orphans if x[0] is not a]
+        for o in to:
+            o.linked.append(a)
+    return outs, {h: lst for h, lst in extras.items() if lst}, unusable, orphans
+
+
+def worn_links(entries: dict[str, Entry], outs: dict[str, list[Outfit]]) -> dict[str, list[str]]:
+    """Worn outfits that have mods tied to them -> those switched on. To be read before outfits change."""
+    return {o.key: [a.base for a in o.linked if a.enabled]
+            for lst in outs.values() for o in lst if o.linked and worn(entries, o)}
+
+
+def follow_links(entries: dict[str, Entry], outs: dict[str, list[Outfit]], before: dict, wanted: dict) -> list[str]:
+    """Mods tied to an outfit go off and on with it. before: worn_links() from before the change.
+    wanted: outfit not worn -> its tied mods that come back with it (kept up to date here).
+    Returns the names switched on or off."""
+    tied = [o for lst in outs.values() for o in lst if o.linked]
+    now = {o.key for o in tied if worn(entries, o)}
+    done = []
+    for key, bases in before.items():
+        if key not in now:
+            wanted[key] = bases
+    for o in tied:
+        for a in o.linked:
+            if a.enabled and not any(a in x.linked and x.key in now for x in tied):
+                if o.key not in before and a.base not in wanted.setdefault(o.key, []):
+                    wanted[o.key].append(a.base)          # on without its outfit: it waits for it
+    for o in tied:
+        if o.key in now and o.key not in before:
+            for base in wanted.pop(o.key, []):
+                a = next((x for x in o.linked if x.base == base), None)
+                if a is None or a.enabled:
+                    continue
+                for b in option_clashes(entries, a, [x for x in entries.values() if x.enabled and not x.mesh_skins]):
+                    set_enabled(b, False)
+                    done.append(b.base)
+                set_enabled(a, True)
+                done.append(a.base)
+    for a in {id(x): x for o in tied for x in o.linked}.values():
+        if a.enabled and not any(a in x.linked and x.key in now for x in tied):
+            set_enabled(a, False)
+            done.append(a.base)
+    for key in [k for k, v in wanted.items() if not v]:
+        del wanted[key]
+    return done
 
 
 # heroes with two bodies: the game numbers them hero + 0 / 1 (Meshes/10290/SK_10290_1029001 is Magik)
@@ -757,7 +811,7 @@ def _recolors_on(entries, skin) -> list[Entry]:
 
 def worn(entries: dict[str, Entry], o: Outfit) -> bool:
     if o.wear is None:
-        return not _mesh_outfit_on(entries, o.skin) and not _recolors_on(entries, o.skin)
+        return not _mesh_outfit_on(entries, o.skin) and not [r for r in _recolors_on(entries, o.skin) if r not in o.linked]
     if o.recolor:            # still on next to another outfit (Activer en plus): it is worn too
         return o.wear.enabled and (o.main is None or o.main.enabled)
     return (o.wear.enabled and (o.main is None or o.main.enabled)
