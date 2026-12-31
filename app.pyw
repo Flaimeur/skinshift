@@ -2642,6 +2642,10 @@ class ModsManager(tk.Frame):
             lines += ['', f'{len(moved)} version(s) déplacée(s) par SkinShift ont besoin de ce mod et seront supprimées aussi :']
             lines += [f'  • {self.app.mod_label(x.base)}' for x in moved]
             gone += moved
+        own = self.app.settings.get('owned_skins', {})
+        if main_alone and any(h in own and mr_manage.owns(own, h, sk) for h, sk in main.mesh_skins):
+            main_alone = False                   # it has its own card, on a skin the player has: it stays
+            addons = [a for a in addons if e.base in {m.base for m in mr_manage.addon_mains(es, a)}]
         if main_alone:
             ans = messagebox.askyesnocancel(APP_NAME, f'Cette tenue a été déplacée depuis « {self.app.mod_label(main.base)} ».\n\n'
                                             'Supprimer aussi ce mod d\'origine ? (il ne sert qu\'à cette tenue)', parent=self)

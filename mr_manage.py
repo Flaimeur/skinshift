@@ -650,7 +650,10 @@ def outfits(entries: dict[str, Entry], owned: dict | None = None):
     outs: dict[str, list[Outfit]] = {}
     family = set()
     for e in es:
-        if not e.mesh_skins or e.base in moved or len({h for h, _ in e.mesh_skins}) != 1:
+        if not e.mesh_skins or len({h for h, _ in e.mesh_skins}) != 1:
+            continue
+        # an original with a moved copy hides behind it, unless the player said they have its own skin
+        if e.base in moved and not any(h in (owned or {}) and owns(owned, h, sk) for h, sk in e.mesh_skins):
             continue
         # one mod may replace a skin and its colour variants: it shows on the one the player has
         hero, skin = sorted(e.mesh_skins, key=lambda x: (not owns(owned, *x), x))[0]
@@ -772,9 +775,17 @@ def wear_also(entries: dict[str, Entry], o: Outfit) -> list[str]:
     return on
 
 
+def _copies_off(entries: dict[str, Entry], e: Entry) -> list[str]:
+    """Switch off the moved copies of e: without their original they would miss their materials."""
+    off = [x for x in entries.values() if x.enabled and main_of(entries, x) is e]
+    for x in off:
+        set_enabled(x, False)
+    return [x.base for x in off]
+
+
 def take_off(entries: dict[str, Entry], o: Outfit) -> list[str]:
     """Switch this outfit off. Its original goes off too, unless another mod that stays on relies on it."""
-    off = []
+    off = _copies_off(entries, o.wear)
     if o.wear.enabled:
         set_enabled(o.wear, False)
         off.append(o.wear.base)
@@ -836,6 +847,7 @@ def wear(entries: dict[str, Entry], o: Outfit) -> list[str]:
                 if x.enabled:
                     set_enabled(x, False)
                     off.append(x.base)
+            off += _copies_off(entries, e)
             d = main_of(entries, e)
             if d and d.enabled:
                 set_enabled(d, False)
