@@ -19,7 +19,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = '1.0.4'                 # the release tag is this with a "v" in front (checked when the exe is built)
+VERSION = '1.0.5'                 # the release tag is this with a "v" in front (checked when the exe is built)
 REPO = 'Flaimeur/skinshift'
 ASSET = 'SkinShift-windows.zip'
 PAGE = f'https://github.com/{REPO}/releases'

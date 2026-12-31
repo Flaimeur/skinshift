@@ -1933,33 +1933,6 @@ class ModsManager(tk.Frame):
         self.outs = outs
         q = self.q_var.get().strip().lower()
         others = extras.pop('', [])
-        heroes = sorted(set(outs) | set(extras), key=lambda h: self.app.hero_name(h).lower())
-        W, gap, cols, cw = self._layout()
-        y, shown = 0, 0
-        for hero in heroes:
-            favs = self.favs()
-            lst = [o for o in outs.get(hero, [])
-                   if (not q or q in (self.outfit_name(o) + ' ' + o.key + ' ' + self.app.hero_name(hero) + ' '
-                                      + ' '.join(self.tags_of(o.key))).lower())
-                   and (not self.only_fav or o.key in favs) and self._tag_ok(o.key)]
-            lst.sort(key=lambda o: o.key not in favs)          # favourites first (stable: original order kept)
-            if (self.only_fav or self.tag_filter) and not lst:
-                continue
-            ex = [a for a in extras.get(hero, [])
-                  if not q or q in (self.app.mod_label(a.base) + ' ' + a.base + ' ' + self.app.hero_name(hero)).lower()]
-            if not lst and not ex:
-                continue
-            shown += 1
-            y = self._draw_hero_head(hero, lst, y + int(14 * s), W) + int(8 * s)
-            for r in range(0, len(lst), cols):
-                drawn = [self._draw_outfit(o, k * (cw + gap), y, cw) for k, o in enumerate(lst[r:r + cols])]
-                h = max(d[1] for d in drawn)
-                for bg, _ in drawn:                       # cards of a row share its height
-                    x0, y0, x1, _ = self.list.canvas.coords(bg)
-                    self.list.canvas.coords(bg, x0, y0, x1, y + h)
-                y += h + gap
-            if ex:
-                y = self._draw_extras(ex, y, W) + int(6 * s)
         def hero_of(a):
             h = a.hero or (sorted(a.skins)[0][0] if len({h for h, _ in a.skins}) == 1 else '')
             return self.app.hero_name(h) if h else ''
@@ -1970,6 +1943,43 @@ class ModsManager(tk.Frame):
             hay = ' '.join([self.app.mod_label(a.base), a.base, hero, sk] + self.tags_of(a.base)).lower()
             return (not q or q in hay) and (not self.only_fav or a.base in self.favs()) and self._tag_ok(a.base)
         by_name = lambda a: (hero_of(a).lower(), self.app.mod_label(a.base).lower())
+        # colours of a skin the player does not have stay under their hero: a mod never vanishes from its place
+        off = {}
+        for a in sorted((a for a in unusable if listed(a)), key=by_name):
+            off.setdefault(a.hero, []).append(a)
+        heroes = sorted(set(outs) | set(extras) | set(off), key=lambda h: self.app.hero_name(h).lower())
+        W, gap, cols, cw = self._layout()
+        y, shown = 0, 0
+        for hero in heroes:
+            favs = self.favs()
+            lst = [o for o in outs.get(hero, [])
+                   if (not q or q in (self.outfit_name(o) + ' ' + o.key + ' ' + self.app.hero_name(hero) + ' '
+                                      + ' '.join(self.tags_of(o.key))).lower())
+                   and (not self.only_fav or o.key in favs) and self._tag_ok(o.key)]
+            lst.sort(key=lambda o: o.key not in favs)          # favourites first (stable: original order kept)
+            no_skin = off.get(hero, [])
+            if (self.only_fav or self.tag_filter) and not lst and not no_skin:
+                continue
+            ex = [a for a in extras.get(hero, []) if not (self.only_fav or self.tag_filter) or lst
+                  if not q or q in (self.app.mod_label(a.base) + ' ' + a.base + ' ' + self.app.hero_name(hero)).lower()]
+            if not lst and not ex and not no_skin:
+                continue
+            shown += 1
+            y = self._draw_hero_head(hero, lst, y + int(14 * s), W, bool(no_skin)) + int(8 * s)
+            for r in range(0, len(lst), cols):
+                drawn = [self._draw_outfit(o, k * (cw + gap), y, cw) for k, o in enumerate(lst[r:r + cols])]
+                h = max(d[1] for d in drawn)
+                for bg, _ in drawn:                       # cards of a row share its height
+                    x0, y0, x1, _ = self.list.canvas.coords(bg)
+                    self.list.canvas.coords(bg, x0, y0, x1, y + h)
+                y += h + gap
+            if ex:
+                y = self._draw_extras(ex, y, W) + int(6 * s)
+            if no_skin:
+                y = self._draw_leftovers('RECOLORATIONS DE SKINS QUE TU N\'AS PAS COCHÉS', 'Sans effet pour toi : elles changent '
+                                         'seulement les couleurs de leur skin et ne peuvent pas aller sur un autre. Si tu as le '
+                                         'skin, coche-le avec « Mes skins ».', no_skin,
+                                         lambda a: f'pour le skin : {self.app.skin_label(mr_manage.main_skin(a))}', y, W) + int(6 * s)
         lost = {a.base: name for a, name in orphans}
         rows = sorted((a for a, _ in orphans if listed(a)), key=by_name)
         if rows:
@@ -1978,12 +1988,6 @@ class ModsManager(tk.Frame):
                                      'dans ~mods. Installe le mod principal pour qu\'ils servent à quelque chose.', rows,
                                      lambda a: f'il manque : {pretty_mod_name(lost[a.base])}' if lost[a.base]
                                      else 'mod principal introuvable', y, W)
-        rows = sorted((a for a in unusable if listed(a)), key=by_name)
-        if rows:
-            shown += 1
-            y = self._draw_leftovers('INUTILISABLES CHEZ TOI', 'Recolorations de skins que tu n\'as pas cochés, sans modèle 3D à '
-                                     'déplacer. Si tu as le skin, coche-le avec « Mes skins » sur la ligne du héros.', rows,
-                                     lambda a: f'pour le skin : {self.app.skin_label(mr_manage.main_skin(a))}', y, W)
         rows = sorted((a for a in others if listed(a)), key=by_name)
         if rows:
             shown += 1
@@ -2003,7 +2007,7 @@ class ModsManager(tk.Frame):
         if self.app.settings.get('auto_move', True):
             self.after(800, self._auto_move)
 
-    def _draw_hero_head(self, hero, lst, y, W):
+    def _draw_hero_head(self, hero, lst, y, W, recolors=False):
         ink, s = self.ink, self.app.scale
         pic = self.app.img.get(self.app.assets.hero_pic(hero), 34, 8, self.app.hero_name(hero))
         ink.image(0, y, pic)
@@ -2011,14 +2015,15 @@ class ModsManager(tk.Frame):
         t = ink.text(44, y + ph / 2, self.app.hero_name(hero).upper(), (FONT_TITLE, 14), TEXT, anchor='w')
         ink.text(self.list.canvas.bbox(t)[2] + 12, y + ph / 2,
                  f'{len(lst)} tenue(s)  ·  une portée par skin (clic droit › Activer en plus pour en cumuler)' if lst
-                 else 'pas de tenue, seulement des extras',
+                 else 'pas de tenue, seulement des recolorations' if recolors else 'pas de tenue, seulement des extras',
                  (FONT, 9), MUTED, anchor='w')
         known = hero in self.app.settings.get('owned_skins', {})
         n_own = len(self.app.settings.get('owned_skins', {}).get(hero, [])) + 1
         bw = int(170 * s)
         ink.button(W - bw, y + (ph - 30) / 2, bw, 30, f'🎽  Mes skins ({n_own})' if known else '🎽  Quels skins as-tu ?',
                    lambda e, h=hero: self.owned_dialog(h), bg=BG,
-                   tip='Coche les skins que tu possèdes : un mod fait pour un skin que tu n\'as pas sera mis sur ton skin automatiquement')
+                   tip='Coche les skins que tu possèdes : un mod avec un modèle 3D fait pour un skin que tu n\'as pas sera mis '
+                       'sur ton skin automatiquement')
         return y + ph
 
     def _draw_outfit(self, o, x, y, cw):
