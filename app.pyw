@@ -2172,7 +2172,7 @@ class ModsManager(tk.Frame):
     def _draw_extras(self, items, y, W):
         c, ink = self.list.canvas, self.ink
         bg = ink.rect(0, y, W, y + 10, CARD)
-        t = ink.text(12, y + 8, 'ACCESSOIRES ET EXTRAS (peluche, icônes, badges, effets…) : avec n\'importe quelle tenue', (FONT, 7, 'bold'), FAINT)
+        t = ink.text(12, y + 8, 'ACCESSOIRES ET EXTRAS (peluche, icônes, effets…) : avec n\'importe quelle tenue', (FONT, 7, 'bold'), FAINT)
         cy = ink.bottom(t) + 4
         for a in items:
             cy = self._draw_option(12, cy, W - 24, a, items, self.app.mod_label(a.base))

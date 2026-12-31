@@ -111,19 +111,17 @@ def _norm(p: str) -> str:
 
 _HERO_DIR = re.compile(r'/(10\d\d)(?:/|$)')
 _HERO_NAME = re.compile(r'(?:^|_)2?(10\d\d)\d{0,3}(?=_|$)')       # img_selecthero_1050001, img_battle_21031020_avatar
-_HERO_BADGE = re.compile(r'proficiency_badge_0(\d\d)\d{6}$')      # img_proficiency_badge_047000001: hero 1047
 
 
 def hero_hint(paths) -> str:
-    """The hero a mod without any skin file is about (effects, icons, badges…), '' when it is not clear."""
+    """The hero a mod without any skin file is about (effects, icons…), '' when it is not clear."""
     from collections import Counter
     c = Counter()
     for p in paths:
         name = p.rsplit('/', 1)[-1]
-        b = _HERO_BADGE.search(name)
         m = _HERO_DIR.search(p) or _HERO_NAME.search(name)
-        if b or m:
-            c['10' + b.group(1) if b else m.group(1)] += 1
+        if m:
+            c[m.group(1)] += 1
     if not c:
         return ''
     hero, n = c.most_common(1)[0]
