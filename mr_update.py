@@ -19,7 +19,7 @@ import time
 import urllib.request
 import zipfile
 
-VERSION = '1.0.14'                 # the release tag is this with a "v" in front (checked when the exe is built)
+VERSION = '1.0.15'                 # the release tag is this with a "v" in front (checked when the exe is built)
 REPO = 'Flaimeur/skinshift'
 ASSET = 'SkinShift-windows.zip'
 PAGE = f'https://github.com/{REPO}/releases'
@@ -158,6 +158,8 @@ def replace_files(new: str, target: str, seconds: float = 30):
         raise UpdateError(f'{target} n\'est pas un dossier SkinShift')
     old = os.path.join(target, OLD)
     shutil.rmtree(old, ignore_errors=True)
+    if os.path.exists(old):         # still held by a program started from the old version: use another folder
+        old = os.path.join(target, f'{OLD}_{int(time.time())}')
     os.makedirs(old, exist_ok=True)
     put, moved = [], []
     try:
@@ -202,9 +204,9 @@ def clean_up():
     """Remove what the last update left: the replaced files and the unpacked download."""
     if not can_install():
         return
-    old = os.path.join(HERE, OLD)
-    if os.path.isdir(old):
-        shutil.rmtree(old, ignore_errors=True)
+    for f in os.listdir(HERE):
+        if f == OLD or f.startswith(OLD + '_'):
+            shutil.rmtree(os.path.join(HERE, f), ignore_errors=True)
     tmp = tempfile.gettempdir()
     for f in os.listdir(tmp):
         p = os.path.join(tmp, f)

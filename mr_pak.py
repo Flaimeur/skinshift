@@ -6,6 +6,7 @@ Read only: lists files and extracts the ones asked for.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import struct
 from ctypes import wintypes
@@ -49,6 +50,16 @@ class _Aes:
         out = wintypes.ULONG()
         if self.bc.BCryptDecrypt(self.key, src, len(data), None, None, 0, dst, len(data), ctypes.byref(out), 0):
             raise OSError('BCryptDecrypt')
+        return _swap32(dst.raw[:out.value]) if self.swap else dst.raw[:out.value]
+
+    def encrypt(self, data: bytes) -> bytes:
+        if len(data) % 16:
+            raise ValueError('AES data not aligned')
+        src = ctypes.create_string_buffer(_swap32(data) if self.swap else data, len(data))
+        dst = ctypes.create_string_buffer(len(data))
+        out = wintypes.ULONG()
+        if self.bc.BCryptEncrypt(self.key, src, len(data), None, None, 0, dst, len(data), ctypes.byref(out), 0):
+            raise OSError('BCryptEncrypt')
         return _swap32(dst.raw[:out.value]) if self.swap else dst.raw[:out.value]
 
 
@@ -364,3 +375,74 @@ if __name__ == '__main__':
     print(p.mount, p.num_entries, len(p.entries), p.methods)
     for k in list(p.entries)[:int(sys.argv[2]) if len(sys.argv) > 2 else 20]:
         print(k)
+
+
+# --------------------------------------------------------------------------- writer
+
+def _fnv64_path(path: str, seed: int = 0) -> int:
+    h = (0xCBF29CE484222325 + seed) & 0xFFFFFFFFFFFFFFFF
+    for b in path.lower().encode('utf-16-le'):
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _fstr(s: str) -> bytes:
+    b = s.encode('ascii') + b'\0'
+    return struct.pack('<i', len(b)) + b
+
+
+def _pad16(b: bytes) -> bytes:
+    return b + b'\0' * (_align16(len(b)) - len(b))
+
+
+def write_pak(path: str, files: dict, key_hex: str = AES_KEY_HEX):
+    """Write a pak v11 laid out like the sound mods that work in the game: encrypted index, the start of each
+    file encrypted, no compression, and the empty `patched_files` marker at the root. `files` maps a path
+    under the game root ("Marvel/Content/...") to its bytes."""
+    aes = _Aes(bytes.fromhex(key_hex))
+    items = [('patched_files', b'')] + sorted((k.replace('\\', '/').lstrip('/'), v) for k, v in files.items())
+    body, enc, where = bytearray(), bytearray(), {}
+    for rel, data in items:
+        off = len(body)
+        stored = bytearray(_pad16(data))
+        limit = encrypted_bytes('/' + rel if rel == 'patched_files' else rel)
+        n = len(stored) if len(data) < limit else limit
+        if n:
+            stored[:n] = aes.encrypt(bytes(stored[:n]))
+        body += struct.pack('<QQQI', 0, len(stored), len(data), 0) + hashlib.sha1(data).digest() + b'\x01' + struct.pack('<I', 0)
+        body += stored
+        if off >= 1 << 32 or len(data) >= 1 << 32:
+            raise ValueError('fichier trop gros pour ce format')
+        where[rel] = len(enc)
+        enc += struct.pack('<III', 0xE0400000, off, len(data))
+    phi = struct.pack('<I', len(items)) + b''.join(struct.pack('<Qi', _fnv64_path(r), where[r]) for r, _ in items) + struct.pack('<I', 0)
+    dirs = {'/': []}
+    for rel, _ in items:
+        d, _, name = rel.rpartition('/')
+        d = d + '/' if d else '/'
+        dirs.setdefault(d, []).append((name, where[rel]))
+        while d != '/':
+            d = d[:-1].rpartition('/')[0]
+            d = d + '/' if d else '/'
+            dirs.setdefault(d, [])
+    fdi = struct.pack('<I', len(dirs))
+    for d in sorted(dirs):
+        fdi += _fstr(d) + struct.pack('<I', len(dirs[d])) + b''.join(_fstr(n) + struct.pack('<i', o) for n, o in dirs[d])
+    phi, fdi = _pad16(phi), _pad16(fdi)
+    mount = _fstr('../../../')
+    idx_len = _align16(len(mount) + 4 + 8 + (4 + 8 + 8 + 20) * 2 + 4 + len(enc) + 4)
+    idx_off = len(body)
+    phi_off = idx_off + idx_len
+    fdi_off = phi_off + len(phi)
+    idx = (mount + struct.pack('<iQ', len(items), 0)
+           + struct.pack('<IQQ', 1, phi_off, len(phi)) + hashlib.sha1(phi).digest()
+           + struct.pack('<IQQ', 1, fdi_off, len(fdi)) + hashlib.sha1(fdi).digest()
+           + struct.pack('<I', len(enc)) + bytes(enc) + struct.pack('<I', 0))
+    idx = _pad16(idx)
+    assert len(idx) == idx_len
+    methods = b'Oodle'.ljust(32, b'\0') + b'\0' * 128
+    footer = (b'\0' * 16 + b'\x01' + struct.pack('<IIQQ', Pak.MAGIC, 11, idx_off, len(idx)) + hashlib.sha1(idx).digest() + methods)
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(body + aes.encrypt(idx) + aes.encrypt(phi) + aes.encrypt(fdi) + footer)
+    os.replace(tmp, path)

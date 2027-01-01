@@ -146,11 +146,37 @@ def render_in_subprocess(retoc_exe: str, paks: str, oodle: str, files: dict, bas
     return p if p and os.path.exists(p) else None
 
 
+def _watchdog(parent: int, limit: float):
+    """Never outlive SkinShift, nor run for ever: a left-over renderer holds the program's files, and an update
+    then cannot replace them."""
+    import ctypes
+    import threading
+    import time
+
+    def alive(pid):
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259          # STILL_ACTIVE
+
+    def watch():
+        end = time.time() + limit
+        while time.time() < end and alive(parent):
+            time.sleep(2)
+        os._exit(1)
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def render_job():
     """The separate process: one job (JSON) on stdin, the picture's path on stdout."""
     import json
     import sys
     sys.stdout.reconfigure(encoding='utf-8')
+    _watchdog(os.getppid(), 300)
     j = json.loads(sys.stdin.read())
     print(render(core.Retoc(j['retoc']), j['paks'], j['oodle'], j['files'], j['base']) or '')
 

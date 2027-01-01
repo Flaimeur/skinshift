@@ -23,6 +23,8 @@ import mr_assets
 import mr_explore  # noqa: E402
 import mr_manage  # noqa: E402
 import mr_migrate  # noqa: E402
+import mr_pak  # noqa: E402
+import mr_sound  # noqa: E402
 import mr_thumbs  # noqa: E402
 import mr_update  # noqa: E402
 
@@ -3840,7 +3842,10 @@ class ModsManager(tk.Frame):
         t = ink.text(0, 6, 'Chaque pack remplace des sons du jeu (voix d\'un héros, effets…). Un seul pack à la fois '
                      'par banque de sons : en activer un coupe les autres. Clique « Écouter » pour entendre ce qu\'il contient.',
                      (FONT, 9), MUTED, width=W)
-        y = ink.bottom(t) + 4
+        y = ink.bottom(t) + 10
+        ink.button(0, y, 260, 36, '🎙  Créer mon pack de sons', lambda ev: self.open_sound_editor(), primary=True,
+                   tip='Écoute les voix et les effets du jeu, remplace ceux que tu veux par tes propres sons')
+        y += 44
         for k in sorted(groups, key=lambda h: '~' if h == 'zz' else self.app.hero_name(h).lower()):
             y += 14
             if k == 'zz':
@@ -3900,6 +3905,17 @@ class ModsManager(tk.Frame):
         bottom = max(cy + 8, y + 52)
         c.coords(bg, 0, y, W, bottom)
         return bottom
+
+    def open_sound_editor(self, hero=None):
+        w = getattr(self, 'sound_editor', None)
+        if w is not None and w.winfo_exists():
+            w.deiconify()
+            w.lift()
+            return
+        if not self.app.retoc or not os.path.isdir(self.app.paks_var.get()):
+            messagebox.showinfo(APP_NAME, 'Le jeu n\'est pas encore chargé.', parent=self)
+            return
+        self.sound_editor = SoundEditor(self.app, self, hero)
 
     def toggle_sound(self, e):
         """On: this pack and none of the others replacing the same sounds. Off: just this one."""
@@ -4241,6 +4257,741 @@ class ImageViewer(tk.Toplevel):
         self._last = (e.x, e.y)
         self.draw()
 
+
+class SoundEditor(tk.Toplevel):
+    """Make a sound pack: pick a sound bank of the game, listen to its sounds, swap some for your own files
+    (cut, volume, fades), and SkinShift builds the pack in ~mods."""
+
+    AUDIO_TYPES = [('Sons', '*.wav *.mp3 *.ogg *.flac *.m4a *.aac *.opus *.wma *.webm *.mp4 *.mkv'), ('Tous', '*.*')]
+
+    def __init__(self, app, manager, hero=None):
+        super().__init__(app)
+        self.app, self.manager = app, manager
+        s = app.scale
+        self.title(f'{APP_NAME} — Éditeur de sons')
+        self.configure(bg=BG)
+        self.geometry(f'{int(1280 * s)}x{int(820 * s)}')
+        self.minsize(int(1160 * s), int(660 * s))
+        ico = os.path.join(HERE, 'assets', 'logo.ico')
+        if os.path.exists(ico):
+            try:
+                self.iconbitmap(ico)
+            except tk.TclError:
+                pass
+        self.after(10, lambda: App._dark_titlebar(self))
+        self.work = os.path.join(mr_assets.CACHE, 'sound_editor')
+        self.ga = None                # mr_sound.GameAudio
+        self.heroes = []              # [(name, id)]
+        self.hero = hero
+        self.bank_list = []           # banks of the hero
+        self.bank = None              # the bank shown
+        self.bk = None                # its mr_sound.Bank
+        self.banks = {}               # bank path -> mr_sound.Bank (game)
+        self.base = {}                # bank path -> mr_sound.Bank of the pack we start from (instead of the game's)
+        self.extra = {}               # its other files (streamed sounds), carried into the new pack
+        self.in_base = {}             # bank path -> source ids the starting pack already changes
+        self.from_pack = None         # a pack made by someone else we start from
+        self.edits = {}               # (bank path, source id) -> dict(audio, src, start, end, gain, fin, fout)
+        self.pack = None              # base of the pack being edited, None for a new one
+        self.sid = None               # the sound selected
+        self.sort = ('n', False)
+        self.busy = False
+        self._redraw_job = None
+        Explorer._style(self)
+        self._build()
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.status('Lecture des sons du jeu…')
+        threading.Thread(target=self._load_game, daemon=True).start()
+
+    # ------------------------------------------------------------ layout
+    def _build(self):
+        s = self.app.scale
+        top = tk.Frame(self, bg='#12141c')
+        top.pack(fill='x')
+        tk.Label(top, image=self.app._logo(30), bg='#12141c').pack(side='left', padx=(18, 10), pady=10)
+        tk.Label(top, text='ÉDITEUR DE SONS', bg='#12141c', fg=TEXT, font=(FONT_TITLE, 16)).pack(side='left')
+        tk.Label(top, text='  remplace des voix et des effets du jeu par tes propres sons',
+                 bg='#12141c', fg=MUTED, font=(FONT, 9)).pack(side='left')
+        tk.Frame(self, bg=ACCENT, height=2).pack(fill='x')
+
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill='both', expand=True, padx=16, pady=14)
+        left = tk.Frame(body, bg=PANEL, width=int(330 * s))
+        left.pack(side='left', fill='y')
+        left.pack_propagate(False)
+
+        def title(parent, text, pad=(14, 6)):
+            tk.Label(parent, text=text, bg=PANEL, fg=TEXT, font=(FONT_TITLE, 12)).pack(anchor='w', padx=14, pady=pad)
+
+        title(left, 'MON PACK')
+        self.pack_var = tk.StringVar()
+        self.pack_cb = ttk.Combobox(left, textvariable=self.pack_var, state='readonly', style='Dark.TCombobox')
+        self.pack_cb.pack(fill='x', padx=14)
+        self.pack_cb.bind('<<ComboboxSelected>>', lambda e: self.open_pack())
+        tk.Label(left, text='Nom du pack', bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor='w', padx=14, pady=(8, 2))
+        self.name_var = tk.StringVar(value='Mon pack de sons')
+        nb = tk.Frame(left, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        nb.pack(fill='x', padx=14)
+        tk.Entry(nb, textvariable=self.name_var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat',
+                 font=(FONT, 10)).pack(fill='x', padx=8, ipady=5)
+        self.count_lbl = tk.Label(left, text='', bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w', justify='left',
+                                  wraplength=int(290 * s))
+        self.count_lbl.pack(fill='x', padx=14, pady=(8, 6))
+        self.make_btn = Button(left, '💾  Créer le pack', self.make_pack, width=int(300 * s), height=40, font_size=10)
+        self.make_btn.pack(padx=14)
+        tk.Label(left, text='Le pack va dans ~mods et s\'active tout seul. Les autres packs qui changent les mêmes '
+                 'sons sont coupés.', bg=PANEL, fg=FAINT, font=(FONT, 8), anchor='w', justify='left',
+                 wraplength=int(290 * s)).pack(fill='x', padx=14, pady=(6, 0))
+
+        tk.Frame(left, bg=LINE, height=1).pack(fill='x', padx=14, pady=(14, 0))
+        title(left, 'HÉROS')
+        self.hero_var = tk.StringVar()
+        self.hero_cb = ttk.Combobox(left, textvariable=self.hero_var, state='readonly', style='Dark.TCombobox')
+        self.hero_cb.pack(fill='x', padx=14)
+        self.hero_cb.bind('<<ComboboxSelected>>', lambda e: self.pick_hero())
+        title(left, 'BANQUES DE SONS', pad=(12, 6))
+        f, self.bank_tv = Explorer.tree(self, left, ('Banque', 'Modifs'), (230, 60), height=12)
+        f.pack(fill='both', expand=True, padx=14, pady=(0, 14))
+        self.bank_tv.bind('<<TreeviewSelect>>', lambda e: self.pick_bank())
+
+        right = tk.Frame(body, bg=PANEL)
+        right.pack(side='left', fill='both', expand=True, padx=(12, 0))
+        hb = tk.Frame(right, bg=PANEL)
+        hb.pack(fill='x', padx=16, pady=(14, 6))
+        self.title_lbl = tk.Label(hb, text='Choisis un héros puis une banque à gauche', bg=PANEL, fg=TEXT,
+                                  font=(FONT_TITLE, 15), anchor='w')
+        self.title_lbl.pack(fill='x')
+        self.sub_lbl = tk.Label(hb, text='', bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w')
+        self.sub_lbl.pack(fill='x')
+
+        fb = tk.Frame(right, bg=PANEL)
+        fb.pack(fill='x', padx=16, pady=(2, 6))
+        sb = tk.Frame(fb, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        sb.pack(side='left')
+        tk.Label(sb, text='⌕', bg=CARD, fg=MUTED, font=(FONT, 12)).pack(side='left', padx=(8, 4))
+        self.q_var = tk.StringVar()
+        self.q_var.trace_add('write', lambda *a: self.fill_sounds())
+        tk.Entry(sb, textvariable=self.q_var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat', width=18,
+                 font=(FONT, 10)).pack(side='left', ipady=4, padx=(0, 8))
+        self.mine_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(fb, text='Seulement mes sons', variable=self.mine_var, command=self.fill_sounds, bg=PANEL,
+                       fg=MUTED, selectcolor=CARD, activebackground=PANEL, activeforeground=TEXT,
+                       font=(FONT, 9)).pack(side='left', padx=12)
+
+        f2, self.tv = Explorer.tree(self, right, ('N°', 'ID Wwise', 'Durée', 'Mon son'), (60, 130, 80, 300), height=12)
+        f2.pack(fill='both', expand=True, padx=16)
+        for c, k in (('N°', 'n'), ('Durée', 'dur'), ('Mon son', 'mine')):
+            self.tv.heading(c, command=lambda k=k: self.sort_by(k))
+        self.tv.bind('<<TreeviewSelect>>', lambda e: self.pick_sound())
+        self.tv.bind('<Double-1>', lambda e: self.play_original())
+        self.tv.tag_configure('mine', foreground=OK)
+        self.tv.tag_configure('base', foreground=GOLD)
+
+        ed = tk.Frame(right, bg=PANEL)
+        ed.pack(fill='x', padx=16, pady=(10, 14))
+        bar = tk.Frame(ed, bg=PANEL)
+        bar.pack(fill='x')
+        B = lambda t, c, p=False, w=130: Button(bar, t, c, primary=p, width=int(w * s), height=34, font_size=9)
+        B('▶  Original', self.play_original, w=110).pack(side='left')
+        self.mine_btn = B('▶  Mon son', self.play_mine, w=110)
+        self.mine_btn.pack(side='left', padx=6)
+        B('■  Stop', self.stop, w=76).pack(side='left')
+        B('📂  Remplacer par un fichier…', self.replace, p=True, w=220).pack(side='left', padx=6)
+        self.undo_btn = B('↺  Remettre l\'original', self.undo, w=160)
+        self.undo_btn.pack(side='left')
+        B('💾  WAV', self.export, w=80).pack(side='left', padx=6)
+
+        self.wave = tk.Canvas(ed, height=int(110 * s), bg='#101218', highlightthickness=0, bd=0)
+        self.wave.pack(fill='x', pady=(10, 6))
+        self.wave.bind('<Configure>', lambda e: self.draw_wave())
+        self.wave.bind('<Button-1>', lambda e: self.wave_click(e, 'start'))
+        self.wave.bind('<Button-3>', lambda e: self.wave_click(e, 'end'))
+
+        row = tk.Frame(ed, bg=PANEL)
+        row.pack(fill='x')
+        self.vars = {}
+
+        def field(label, key, width=6):
+            tk.Label(row, text=label, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side='left', padx=(0, 4))
+            v = tk.StringVar()
+            v.trace_add('write', lambda *a: self.changed(key))
+            box = tk.Frame(row, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+            box.pack(side='left', padx=(0, 14))
+            e = tk.Entry(box, textvariable=v, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat', width=width,
+                         font=(FONT, 10), justify='center')
+            e.pack(ipady=3)
+            self.vars[key] = (v, e)
+        field('Début (s)', 'start')
+        field('Fin (s)', 'end')
+        field('Fondu début (s)', 'fin', 5)
+        field('Fondu fin (s)', 'fout', 5)
+        tk.Label(row, text='Volume', bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side='left', padx=(0, 4))
+        self.gain = tk.Scale(row, from_=10, to=300, orient='horizontal', length=int(200 * s), showvalue=True,
+                             resolution=5, bg=PANEL, fg=TEXT, troughcolor=CARD, highlightthickness=0, bd=0,
+                             activebackground=ACCENT, sliderrelief='flat', font=(FONT, 8),
+                             command=lambda v: self.changed('gain'))
+        self.gain.pack(side='left')
+        tk.Label(row, text='%', bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side='left')
+        self.status_lbl = tk.Label(ed, text='', bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w', justify='left')
+        self.status_lbl.pack(fill='x', pady=(8, 0))
+        self._loading = False
+        self.show_edit()
+
+    def status(self, text, color=MUTED):
+        if self.winfo_exists():
+            self.status_lbl.configure(text=text, fg=color)
+
+    def close(self):
+        self.stop()
+        if self.ga:
+            self.ga.close()
+        self.destroy()
+
+    # ------------------------------------------------------------ game, heroes, banks
+    def _load_game(self):
+        try:
+            ga = mr_sound.GameAudio(self.app.paks_var.get(), self.app.oodle_dll())
+            err = None
+        except Exception as ex:
+            ga, err = None, str(ex)
+
+        def done():
+            if not self.winfo_exists():
+                return
+            if err:
+                self.status(f'Impossible de lire les sons du jeu : {err}', WARN)
+                return
+            self.ga = ga
+            ids = sorted({b['skin'][:4] for b in ga.banks()})
+            self.heroes = sorted(((self.app.hero_name(h), h) for h in ids), key=lambda t: t[0].lower())
+            self.hero_cb.configure(values=[n for n, _ in self.heroes])
+            self.fill_packs()
+            pick = self.hero if self.hero in ids else (self.heroes[0][1] if self.heroes else None)
+            if pick:
+                self.hero_var.set(self.app.hero_name(pick))
+                self.pick_hero()
+            self.status('Double-clique sur un son pour l\'écouter, puis « Remplacer par un fichier… » pour mettre le tien.')
+        self.app.ui(done)
+
+    def pick_hero(self):
+        name = self.hero_var.get()
+        self.hero = next((h for n, h in self.heroes if n == name), None)
+        self.bank_list = self.ga.banks(self.hero) if (self.ga and self.hero) else []
+        self.fill_banks()
+        if self.bank_list:
+            first = next((i for i, b in enumerate(self.bank_list) if b['kind'] == 'vo' and b['lang'] == 'English(US)'), 0)
+            self.bank_tv.selection_set(str(first))
+            self.bank_tv.see(str(first))
+
+    def fill_banks(self):
+        tv = self.bank_tv
+        keep = tv.selection()
+        tv.delete(*tv.get_children())
+        for i, b in enumerate(self.bank_list):
+            n = sum(1 for (p, _) in self.edits if p == b['path'])
+            tv.insert('', 'end', iid=str(i), values=(mr_sound.bank_label(b, self.app.skin_label),
+                                                     n or ('pack' if b['path'] in self.base else '')),
+                      tags=('mine',) if n else ('base',) if b['path'] in self.base else ())
+        tv.tag_configure('mine', foreground=OK)
+        tv.tag_configure('base', foreground=GOLD)
+        if keep and tv.exists(keep[0]):
+            tv.selection_set(keep[0])
+
+    def game_bank(self, path):
+        if path not in self.banks:
+            self.banks[path] = mr_sound.Bank(self.ga.read(path))
+        return self.banks[path]
+
+    def start_bank(self, path):
+        return self.base.get(path) or self.game_bank(path)
+
+    def pick_bank(self):
+        sel = self.bank_tv.selection()
+        if not sel:
+            return
+        b = self.bank_list[int(sel[0])]
+        if self.bank is b:
+            return
+        self.stop()
+        self.bank, self.bk, self.sid = b, None, None
+        self.title_lbl.configure(text=f'{self.app.hero_name(self.hero)} — {mr_sound.bank_label(b, self.app.skin_label)}')
+        self.sub_lbl.configure(text='Lecture de la banque…')
+        self.tv.delete(*self.tv.get_children())
+        self.show_edit()
+
+        def job():
+            try:
+                bk, err = self.start_bank(b['path']), None
+            except Exception as ex:
+                bk, err = None, str(ex)
+
+            def done():
+                if not self.winfo_exists() or self.bank is not b:
+                    return
+                if err:
+                    self.sub_lbl.configure(text=f'Lecture impossible : {err}')
+                    return
+                self.bk = bk
+                self.fill_sounds()
+            self.app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    # ------------------------------------------------------------ sounds of a bank
+    def _orig_wem(self, sid):
+        w = self.bk.wem(sid)
+        if self.bk.stream.get(sid):
+            mine = next((d for p, d in self.extra.items() if p.lower().endswith(f'/{sid}.wem')), None)
+            w = mine or self.ga.full_media(sid, self.bank['lang']) or w
+        return w
+
+    def fill_sounds(self):
+        if not self.bk:
+            return
+        tv, bp = self.tv, self.bank['path']
+        tv.delete(*tv.get_children())
+        q = self.q_var.get().strip()
+        rows = []
+        for n, sid in enumerate(self.bk.sounds(), 1):
+            e = self.edits.get((bp, sid))
+            if self.mine_var.get() and not e and sid not in self.in_base.get(bp, ()):
+                continue
+            if q and q not in str(sid) and q != str(n):
+                continue
+            rows.append((n, sid, mr_sound.wem_seconds(self.bk.wem(sid)), e))
+        k, rev = self.sort
+        key = {'n': lambda r: r[0], 'dur': lambda r: r[2], 'mine': lambda r: (r[3] is None, r[0])}[k]
+        rows.sort(key=key, reverse=rev)
+        for n, sid, dur, e in rows:
+            tv.insert('', 'end', iid=str(sid), values=(n, sid, f'{dur:.1f} s', self._mine_text(e, sid)),
+                      tags=('mine',) if e else ('base',) if sid in self.in_base.get(bp, ()) else ())
+        total = len(self.bk.sounds())
+        mine = sum(1 for (p, _) in self.edits if p == bp)
+        self.sub_lbl.configure(text=f'{total} sons · {mine} remplacé(s) · double-clique pour écouter · '
+                                    f'clic sur « N° » ou « Durée » pour trier')
+        if self.sid is not None and tv.exists(str(self.sid)):
+            tv.selection_set(str(self.sid))
+            tv.see(str(self.sid))
+        self.update_count()
+
+    def _mine_text(self, e, sid=None):
+        if not e:
+            return 'déjà changé dans le pack de départ' if sid in self.in_base.get(self.bank['path'], ()) else ''
+        return f'{e["src"]} · {self.kept(e):.1f} s'
+
+    @staticmethod
+    def kept(e):
+        full = e['audio'].seconds
+        return max(0.0, min(full, e['end'] or full) - min(full, e['start']))
+
+    def sort_by(self, k):
+        self.sort = (k, not self.sort[1] if self.sort[0] == k else k != 'n')
+        self.fill_sounds()
+
+    def pick_sound(self):
+        sel = self.tv.selection()
+        if not sel:
+            return
+        self.sid = int(sel[0])
+        self.show_edit()
+
+    def cur(self):
+        return self.edits.get((self.bank['path'], self.sid)) if (self.bank and self.sid is not None) else None
+
+    def show_edit(self):
+        e = self.cur()
+        self._loading = True
+        for k, (v, w) in self.vars.items():
+            val = e[k] if e else 0
+            v.set('' if not val else f'{val:g}')
+            w.configure(state='normal' if e else 'disabled', disabledbackground=CARD)
+        self.gain.set(e['gain'] if e else 100)
+        self.gain.configure(state='normal' if e else 'disabled')
+        self._loading = False
+        self.mine_btn.set_enabled(bool(e))
+        self.undo_btn.set_enabled(bool(e))
+        self.draw_wave()
+
+    # ------------------------------------------------------------ editing
+    def changed(self, key):
+        e = self.cur()
+        if self._loading or not e:
+            return
+        if key == 'gain':
+            e['gain'] = int(float(self.gain.get()))
+        else:
+            txt = self.vars[key][0].get().strip().replace(',', '.')
+            try:
+                e[key] = max(0.0, float(txt)) if txt else 0.0
+            except ValueError:
+                return
+        if self._redraw_job:
+            self.after_cancel(self._redraw_job)
+        self._redraw_job = self.after(250, self._after_change)
+
+    def _after_change(self):
+        self._redraw_job = None
+        self.draw_wave()
+        e = self.cur()
+        if e and self.tv.exists(str(self.sid)):
+            vals = list(self.tv.item(str(self.sid), 'values'))
+            vals[3] = self._mine_text(e)
+            self.tv.item(str(self.sid), values=vals)
+
+    @staticmethod
+    def render(e):
+        a = e['audio'].cut(e['start'], e['end'])
+        return a.gain(e['gain'] / 100).fade(e['fin'], e['fout'])
+
+    def replace(self):
+        if not self.bk or self.sid is None:
+            self.status('Choisis d\'abord le son du jeu à remplacer dans la liste.', WARN)
+            return
+        p = filedialog.askopenfilename(parent=self, title='Ton son', filetypes=self.AUDIO_TYPES)
+        if not p:
+            return
+        key = (self.bank['path'], self.sid)
+        self.status(f'Lecture de {os.path.basename(p)}…')
+
+        def job():
+            try:
+                res = (mr_sound.load_audio(p, self.work), None)
+            except Exception as ex:
+                res = (None, str(ex))
+
+            def done():
+                if not self.winfo_exists():
+                    return
+                a, err = res
+                if err:
+                    self.status(err, WARN)
+                    return
+                if a.seconds < 0.05:
+                    self.status('Ce fichier ne contient presque pas de son.', WARN)
+                    return
+                self.edits[key] = dict(audio=a, src=os.path.basename(p), start=0.0, end=0.0, gain=100, fin=0.0, fout=0.0)
+                orig = mr_sound.wem_seconds(self.bk.wem(key[1])) if self.bk else 0
+                self.status(f'Son remplacé : {os.path.basename(p)} ({a.seconds:.1f} s, original {orig:.1f} s). '
+                            'Clique « ▶ Mon son » pour écouter. Pour couper : clic gauche sur l\'onde pour le début, '
+                            'clic droit pour la fin.', OK)
+                self.fill_banks()
+                self.fill_sounds()
+                self.show_edit()
+            self.app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    def undo(self):
+        e = self.cur()
+        if not e:
+            return
+        self.stop()
+        del self.edits[(self.bank['path'], self.sid)]
+        self.fill_banks()
+        self.fill_sounds()
+        self.show_edit()
+        self.status('Le son d\'origine est remis.')
+
+    def wave_click(self, ev, which):
+        e = self.cur()
+        if not e:
+            return
+        W = max(1, self.wave.winfo_width())
+        t = round(max(0.0, min(1.0, ev.x / W)) * e['audio'].seconds, 2)
+        if which == 'end' and t <= e['start']:
+            return
+        if which == 'start' and e['end'] and t >= e['end']:
+            return
+        self.vars[which][0].set(f'{t:g}')
+
+    def draw_wave(self):
+        c = self.wave
+        c.delete('all')
+        W, H = max(10, c.winfo_width()), max(10, c.winfo_height())
+        e = self.cur()
+        if not e:
+            msg = ('Choisis un son dans la liste, écoute-le, puis « Remplacer par un fichier… ».' if self.bk
+                   else 'Choisis une banque de sons à gauche.')
+            c.create_text(W / 2, H / 2, text=msg, fill=FAINT, font=(FONT, 10))
+            return
+        if e.get('_pk', (0,))[0] != W:
+            e['_pk'] = (W, e['audio'].peaks(W // 2), e['audio'].peak_level())
+        g = e['gain'] / 100
+        peaks = [(max(-32768, lo * g), min(32767, hi * g)) for lo, hi in e['_pk'][1]]
+        mid = H / 2
+        dur = e['audio'].seconds or 1
+        x0 = e['start'] / dur * W
+        x1 = (e['end'] / dur * W) if e['end'] else W
+        for i, (lo, hi) in enumerate(peaks):
+            x = i * 2
+            inside = x0 <= x <= x1
+            col = ACCENT if inside else '#3a3f4f'
+            if inside and (hi >= 32700 or lo <= -32700):
+                col = WARN
+            c.create_line(x, mid - hi / 32768 * (mid - 6), x, mid - lo / 32768 * (mid - 6) + 1, fill=col)
+        c.create_line(x0, 0, x0, H, fill=TEXT)
+        c.create_line(x1 - 1, 0, x1 - 1, H, fill=TEXT)
+        clip = ' · trop fort : ça sature (en orange)' if e['_pk'][2] * g >= 0.995 else ''
+        c.create_text(8, 8, anchor='nw', text=f'{e["src"]} · gardé {self.kept(e):.2f} s sur {dur:.2f} s{clip}',
+                      fill=TEXT, font=(FONT, 8))
+        c.create_text(W - 8, H - 6, anchor='se', text='clic gauche = début · clic droit = fin', fill=FAINT, font=(FONT, 8))
+
+    # ------------------------------------------------------------ playback
+    def _play(self, path):
+        import winsound
+        self.stop()
+        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+
+    def stop(self):
+        try:
+            import winsound
+            winsound.PlaySound(None, 0)
+        except Exception:
+            pass
+
+    def _orig_wav(self, sid):
+        d = os.path.join(self.work, os.path.splitext(os.path.basename(self.bank['path']))[0] + '_' + (self.bank['lang'] or 'x'))
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, f'{sid}.wav')
+        if not os.path.exists(p):
+            mr_explore.wem_to_wav(self._orig_wem(sid), p)
+        return p
+
+    def play_original(self):
+        if not self.bk or self.sid is None:
+            return
+        try:
+            p = self._orig_wav(self.sid)
+        except Exception as ex:
+            self.status(f'Lecture impossible : {ex}', WARN)
+            return
+        self.status(f'▶ Son d\'origine {self.sid} ({mr_explore.wav_duration(p):.1f} s)')
+        self._play(p)
+
+    def play_mine(self):
+        e = self.cur()
+        if not e:
+            return
+        os.makedirs(self.work, exist_ok=True)
+        self.stop()
+        p = self.render(e).wav(os.path.join(self.work, 'mine.wav'))
+        self.status(f'▶ Ton son ({mr_explore.wav_duration(p):.1f} s)')
+        self._play(p)
+
+    def export(self):
+        if not self.bk or self.sid is None:
+            return
+        e = self.cur()
+        try:
+            src = None if e else self._orig_wav(self.sid)
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, str(ex), parent=self)
+            return
+        p = filedialog.asksaveasfilename(parent=self, defaultextension='.wav', filetypes=[('WAV', '*.wav')],
+                                         initialfile=f'{self.sid}{"_mien" if e else ""}.wav')
+        if not p:
+            return
+        if e:
+            self.render(e).wav(p)
+        else:
+            shutil.copyfile(src, p)
+
+    # ------------------------------------------------------------ packs
+    def _own_packs(self):
+        """[(kind, base, file)]: packs made here first ('own'), then the other installed sound packs ('other')."""
+        own, other = [], []
+        mods = self.manager.mods_dir()
+        for f in sorted(os.listdir(mods)) if os.path.isdir(mods) else ():
+            b, x = os.path.splitext(f)
+            if b.startswith('SkinShift_Son_') and x.lower() in ('.pak',) + mr_manage.OFF_EXTS:
+                own.append(('own', b, os.path.join(mods, f)))
+        for e in sorted(self.manager.entries.values(), key=lambda e: self.app.mod_label(e.base).lower()):
+            if (e.audio and e.complete and e.legacy and not e.mesh_skins and not e.base.startswith('SkinShift_Son_')
+                    and (e.files.get('.pak') or next((e.files[x] for x in mr_manage.OFF_EXTS if x in e.files), None))):
+                other.append(('other', e.base, e.files.get('.pak') or next(e.files[x] for x in mr_manage.OFF_EXTS if x in e.files)))
+        return own + other
+
+    def _pack_title(self, kind, base):
+        return self.app.mod_label(base) if kind == 'own' else f'Partir de : {self.app.mod_label(base)}'
+
+    def fill_packs(self):
+        self.packs = self._own_packs()
+        names = ['➕ Nouveau pack (sons du jeu)'] + [self._pack_title(k, b) for k, b, _ in self.packs]
+        self.pack_cb.configure(values=names)
+        cur = next((i + 1 for i, (k, b, _) in enumerate(self.packs) if b in (self.pack, self.from_pack)), 0)
+        self.pack_cb.current(cur)
+
+    def _reset_pack(self):
+        self.edits.clear()
+        self.base.clear()
+        self.extra.clear()
+        self.in_base.clear()
+        self.pack = self.from_pack = None
+        self.bank = self.bk = None
+
+    def open_pack(self):
+        i = self.pack_cb.current()
+        if self.edits and not messagebox.askyesno(APP_NAME, 'Tes changements pas encore mis dans un pack seront oubliés. '
+                                                  'Continuer ?', parent=self):
+            self.fill_packs()
+            return
+        self.stop()
+        self._reset_pack()
+        if i <= 0:
+            self.name_var.set('Mon pack de sons')
+            self.after_pack()
+            return
+        kind, base, path = self.packs[i - 1]
+        if kind == 'own':
+            self.pack = base
+            self.name_var.set(self.app.mod_label(base))
+        else:
+            self.from_pack = base
+            self.name_var.set(self.app.mod_label(base) + ' perso')
+        self.status('Lecture du pack…')
+
+        def job():
+            banks, extra, changed, err = {}, {}, {}, None
+            try:
+                pk = mr_pak.Pak(path, self.app.oodle_dll())
+                try:
+                    for e in pk.entries:
+                        lo = e.lower()
+                        if lo.endswith('.bnk') and lo in self.ga.where:
+                            real = self.ga.where[lo][1]
+                            banks[real] = mine = mr_sound.Bank(pk.read(e))
+                            game = self.game_bank(real)
+                            changed[real] = {sid for sid in mine.sounds() if mine.wem(sid) != game.wem(sid)}
+                        elif lo.endswith('.wem') or lo.endswith('.bnk'):
+                            extra[e] = pk.read(e)
+                finally:
+                    pk.close()
+            except Exception as ex:
+                err = str(ex)
+
+            def done():
+                if not self.winfo_exists():
+                    return
+                if err:
+                    self.status(f'Pack illisible : {err}', WARN)
+                    return
+                self.base.update(banks)
+                self.extra.update(extra)
+                self.in_base.update(changed)
+                self.after_pack()
+                n = sum(len(v) for v in changed.values())
+                self.status(f'Pack ouvert : {n} son(s) déjà changé(s) (en jaune dans la liste). Remplace ceux que tu veux, '
+                            'le reste du pack est gardé tel quel.', OK)
+            self.app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    def after_pack(self):
+        self.fill_banks()
+        first = next(iter(self.base), None)
+        sel = next((i for i, b in enumerate(self.bank_list) if b['path'] == first), None) if first else None
+        if first and sel is None:                  # the pack is for another hero: show that hero
+            b = next((x for x in self.ga.banks() if x['path'] == first), None)
+            if b:
+                self.hero_var.set(self.app.hero_name(b['skin'][:4]))
+                self.pick_hero()
+                sel = next((i for i, x in enumerate(self.bank_list) if x['path'] == first), None)
+        if sel is None and self.bank_list:
+            sel = next((i for i, b in enumerate(self.bank_list) if b['kind'] == 'vo' and b['lang'] == 'English(US)'), 0)
+        if sel is not None:
+            self.bank_tv.selection_remove(*self.bank_tv.selection())
+            self.bank_tv.selection_set(str(sel))
+            self.bank_tv.see(str(sel))
+        self.show_edit()
+        self.update_count()
+
+    def update_count(self):
+        nb = len({p for p, _ in self.edits})
+        t = (f'{len(self.edits)} son(s) remplacé(s) dans {nb} banque(s).' if self.edits
+             else 'Aucun son remplacé pour l\'instant.')
+        if self.base:
+            n = sum(len(v) for v in self.in_base.values())
+            t += f'\nPack de départ : {self.app.mod_label(self.pack or self.from_pack)} ({n} son(s) déjà changé(s), gardés).'
+        self.count_lbl.configure(text=t)
+        self.make_btn.set_enabled(bool(self.edits) and not self.busy)
+
+    def make_pack(self):
+        if not self.edits or self.busy:
+            return
+        name = self.name_var.get().strip() or 'Mon pack de sons'
+        base = mr_sound.mod_base(name)
+        if mr_manage.game_running():
+            messagebox.showwarning(APP_NAME, 'Le jeu est ouvert.\nFerme Marvel Rivals, puis clique de nouveau sur '
+                                   '« Créer le pack ».', parent=self)
+            return
+        if base in {b for k, b, _ in self._own_packs() if k == 'own'} and base != self.pack and not messagebox.askyesno(
+                APP_NAME, f'Un pack « {self.app.mod_label(base)} » existe déjà. Le remplacer ?', parent=self):
+            return
+        self.stop()
+        self.busy = True
+        self.update_count()
+        self.status('Création du pack…')
+        edits, start, extra = dict(self.edits), dict(self.base), dict(self.extra)
+        mods = self.manager.mods_dir()
+
+        def job():
+            try:
+                by_bank = {}
+                for (path, sid), e in edits.items():
+                    by_bank.setdefault(path, {})[sid] = self.render(e).wem()
+                files = dict(extra)
+                files.update({p: b.data for p, b in start.items()})          # the starting pack's banks, as they are
+                files.update({p: self.start_bank(p).rebuild(r) for p, r in by_bank.items()})
+                out = mr_sound.build_mod(mods, name, files)
+                for x in mr_manage.OFF_EXTS:          # an older, switched-off copy of the same pack
+                    old = os.path.join(mods, base + x)
+                    if os.path.exists(old):
+                        os.remove(old)
+                res = (out, [p for p in files if p.lower().endswith('.bnk')], None)
+            except Exception as ex:
+                res = (None, None, str(ex))
+
+            def done():
+                self.busy = False
+                out, paths, err = res
+                if not self.winfo_exists():
+                    return
+                self.update_count()
+                if err:
+                    self.status(f'Pack pas créé : {err}', WARN)
+                    messagebox.showerror(APP_NAME, f'Le pack n\'a pas pu être créé :\n{err}', parent=self)
+                    return
+                self.app.settings.setdefault('mod_labels', {})[base] = name
+                self.app.save_settings()
+                off, both = self._switch_off_rivals(base, paths)
+                self.pack = base
+                self.fill_packs()
+                self.manager.changed = True
+                self.manager.scan(force=True)
+                msg = f'Pack « {name} » créé et activé ({len(edits)} son(s) remplacé(s)). Lance le jeu pour l\'entendre.'
+                if off:
+                    msg += '\nCoupé(s) car ils changent les mêmes sons : ' + ', '.join(off)
+                if both:
+                    msg += '\nCes tenues changent aussi ces sons, le jeu n\'en gardera qu\'un : ' + ', '.join(both)
+                self.status(msg, OK)
+                self.app.write(f'Éditeur de sons : {os.path.basename(out)}')
+            self.app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _switch_off_rivals(self, base, paths):
+        """Switch off the other sound packs on the same banks; outfits that also change them are only named."""
+        mine = {(a['bank'].lower(), a['lang']) for a in mr_manage.audio_parts(paths)}
+        off, both = [], []
+        for o in list(self.manager.entries.values()):
+            if o.base == base or not o.enabled or not o.audio:
+                continue
+            if mine & {(a['bank'].lower(), a['lang']) for a in o.audio}:
+                if o.mesh_skins:
+                    both.append(self.app.mod_label(o.base))
+                    continue
+                try:
+                    mr_manage.set_enabled(o, False)
+                    off.append(self.app.mod_label(o.base))
+                except (mr_manage.ModLocked, core.RetargetError, OSError):
+                    pass
+        return off, both
 
 class Explorer(tk.Toplevel):
     """Look inside any mod in ~mods: 3D models, textures, UI images, sounds, materials and data files."""
