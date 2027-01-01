@@ -4262,6 +4262,7 @@ class SoundEditor(tk.Toplevel):
     """Make a sound pack: pick a sound bank of the game, listen to its sounds, swap some for your own files
     (cut, volume, fades), and SkinShift builds the pack in ~mods."""
 
+    GAME_NAME = '🎮 Sons du jeu (combat, kills, menus)'
     AUDIO_TYPES = [('Sons', '*.wav *.mp3 *.ogg *.flac *.m4a *.aac *.opus *.wma *.webm *.mp4 *.mkv'), ('Tous', '*.*')]
 
     def __init__(self, app, manager, hero=None):
@@ -4463,15 +4464,19 @@ class SoundEditor(tk.Toplevel):
                 return
             self.ga = ga
             ids = sorted({b['skin'][:4] for b in ga.banks()})
-            self.heroes = sorted(((self.app.hero_name(h), h) for h in ids), key=lambda t: t[0].lower())
+            self.heroes = [(self.GAME_NAME, mr_sound.GAME)] + sorted(((self.app.hero_name(h), h) for h in ids),
+                                                                  key=lambda t: t[0].lower())
             self.hero_cb.configure(values=[n for n, _ in self.heroes])
             self.fill_packs()
-            pick = self.hero if self.hero in ids else (self.heroes[0][1] if self.heroes else None)
+            pick = self.hero if (self.hero in ids or self.hero == mr_sound.GAME) else (self.heroes[1][1] if ids else None)
             if pick:
-                self.hero_var.set(self.app.hero_name(pick))
+                self.hero_var.set(self.hero_title(pick))
                 self.pick_hero()
             self.status('Double-clique sur un son pour l\'écouter, puis « Remplacer par un fichier… » pour mettre le tien.')
         self.app.ui(done)
+
+    def hero_title(self, h):
+        return self.GAME_NAME if h == mr_sound.GAME else self.app.hero_name(h)
 
     def pick_hero(self):
         name = self.hero_var.get()
@@ -4514,7 +4519,8 @@ class SoundEditor(tk.Toplevel):
             return
         self.stop()
         self.bank, self.bk, self.sid = b, None, None
-        self.title_lbl.configure(text=f'{self.app.hero_name(self.hero)} — {mr_sound.bank_label(b, self.app.skin_label)}')
+        who = 'Sons du jeu' if self.hero == mr_sound.GAME else self.app.hero_name(self.hero)
+        self.title_lbl.configure(text=f'{who} — {mr_sound.bank_label(b, self.app.skin_label)}')
         self.sub_lbl.configure(text='Lecture de la banque…')
         self.tv.delete(*self.tv.get_children())
         self.show_edit()
@@ -4562,7 +4568,7 @@ class SoundEditor(tk.Toplevel):
         key = {'n': lambda r: r[0], 'dur': lambda r: r[2], 'mine': lambda r: (r[3] is None, r[0])}[k]
         rows.sort(key=key, reverse=rev)
         for n, sid, dur, e in rows:
-            tv.insert('', 'end', iid=str(sid), values=(n, sid, f'{dur:.1f} s', self._mine_text(e, sid)),
+            tv.insert('', 'end', iid=str(sid), values=(n, sid, f'{dur:.1f} s' if dur else '—', self._mine_text(e, sid)),
                       tags=('mine',) if e else ('base',) if sid in self.in_base.get(bp, ()) else ())
         total = len(self.bk.sounds())
         mine = sum(1 for (p, _) in self.edits if p == bp)
@@ -4888,9 +4894,9 @@ class SoundEditor(tk.Toplevel):
         first = next(iter(self.base), None)
         sel = next((i for i, b in enumerate(self.bank_list) if b['path'] == first), None) if first else None
         if first and sel is None:                  # the pack is for another hero: show that hero
-            b = next((x for x in self.ga.banks() if x['path'] == first), None)
+            b = next((x for x in self.ga.banks() + self.ga.banks(mr_sound.GAME) if x['path'] == first), None)
             if b:
-                self.hero_var.set(self.app.hero_name(b['skin'][:4]))
+                self.hero_var.set(self.hero_title(b['skin'][:4] or mr_sound.GAME))
                 self.pick_hero()
                 sel = next((i for i, x in enumerate(self.bank_list) if x['path'] == first), None)
         if sel is None and self.bank_list:

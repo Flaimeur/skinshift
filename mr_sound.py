@@ -26,6 +26,13 @@ RATE, CHANNELS = 48000, 2          # what files converted with ffmpeg become
 KIND_LABELS = {'vo': 'Voix', 'sfx': 'Effets et capacités', 'display': 'Présentation au lobby',
                'display_breath': 'Respirations au lobby'}
 LANG_LABELS = {'English(US)': 'anglais', 'Japanese(JP)': 'japonais', 'Chinese(CN)': 'chinois'}
+GAME = 'game'                      # the "hero" holding the game's common sounds (combat, menus, announcer)
+COMMON_LABELS = {'bnk_ui_battle': 'Combat : touches, kills, alertes', 'bnk_impact_general': 'Impacts des coups',
+                 'bnk_ui_interface': 'Menus et interface', 'bnk_vo_system': 'Annonceur',
+                 'bnk_ui_share': 'Interface : partage', 'bnk_ui_audiodevice': 'Interface : réglages audio',
+                 'bnk_ui_tutorial_level': 'Tutoriel', 'bnk_impact_battlechess': 'Impacts (mode échecs)',
+                 'bnk_ui_springfestival': 'Interface : fête du printemps', 'bnk_ui_winterfestival': 'Interface : fête d\'hiver'}
+_COMMON_RE = re.compile(r'(?i)^marvel/content/wwiseaudio/(?:([^/]+)/)?(bnk_(?:ui|impact)_[a-z_]+|bnk_vo_system)\.bnk$')
 _BANK_RE = re.compile(r'(?i)^marvel/content/wwiseaudio/(?:([^/]+)/)?bnk_(vo|sfx|display_breath|display)_(\d{7})\.bnk$')
 
 
@@ -74,6 +81,15 @@ class GameAudio:
 
     def banks(self, hero: str | None = None) -> list[dict]:
         out = []
+        if hero == GAME:
+            for lo, (_, real) in self.where.items():
+                m = _COMMON_RE.match(real)
+                if m:
+                    out.append(dict(path=real, lang=m.group(1) or '', kind='common', skin='', name=m.group(2).lower()))
+            top = list(COMMON_LABELS)
+            out.sort(key=lambda b: (top.index(b['name']) if b['name'] in top else 99, b['name'],
+                                    b['lang'] != 'English(US)', b['lang']))
+            return out
         for lo, (_, real) in self.where.items():
             m = _BANK_RE.match(real)
             if m and (hero is None or m.group(3).startswith(hero)):
@@ -94,6 +110,9 @@ class GameAudio:
 
 
 def bank_label(b: dict, skin_label=None) -> str:
+    if b['kind'] == 'common':
+        t = COMMON_LABELS.get(b['name']) or b['name'].replace('bnk_', '').replace('_', ' ').capitalize()
+        return t + (f' ({LANG_LABELS.get(b["lang"], b["lang"])})' if b['lang'] else '')
     t = KIND_LABELS.get(b['kind'], b['kind'])
     if b['lang']:
         t += f' ({LANG_LABELS.get(b["lang"], b["lang"])})'
@@ -141,8 +160,7 @@ class Bank:
                 p += 5 + size
 
     def sounds(self) -> list[int]:
-        seen = [w for w in self.didx if w in self.refs]
-        return seen + sorted(set(self.refs) - set(seen))
+        return list(self.refs)          # in the order of the sound objects: the same after a rebuild
 
     def wem(self, sid: int) -> bytes | None:
         if sid not in self.media:
