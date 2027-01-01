@@ -242,6 +242,12 @@ class Scanner:
 
     def _paths(self, e: Entry) -> list[str]:
         src = e.files.get('.utoc') if not e.legacy else (e.files.get('.pak') or next(e.files[x] for x in OFF_EXTS if x in e.files))
+        if not e.legacy:
+            try:        # a container encrypted by halves breaks retoc: make it a plain one (same content), game closed
+                import mr_pak
+                mr_pak.repair_half_encrypted(src, allowed=lambda: not game_running())
+            except Exception:
+                pass
         st = os.stat(src)
         key = f'{os.path.basename(src) if not e.legacy else e.base}|{st.st_size}|{int(st.st_mtime)}'
         if key in self.cache:

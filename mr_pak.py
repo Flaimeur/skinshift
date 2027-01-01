@@ -25,8 +25,9 @@ def _swap32(b: bytes) -> bytes:
 class _Aes:
     """AES-256-ECB with Unreal's 32-bit word byte order (key and data words are byte-swapped)."""
 
-    def __init__(self, key: bytes):
-        key = _swap32(key)
+    def __init__(self, key: bytes, swap: bool = True):
+        self.swap = swap
+        key = _swap32(key) if swap else key
         bc = ctypes.WinDLL('bcrypt')
         self.bc = bc
         self.alg = ctypes.c_void_p()
@@ -43,12 +44,12 @@ class _Aes:
     def decrypt(self, data: bytes) -> bytes:
         if len(data) % 16:
             raise ValueError('AES data not aligned')
-        src = ctypes.create_string_buffer(_swap32(data), len(data))
+        src = ctypes.create_string_buffer(_swap32(data) if self.swap else data, len(data))
         dst = ctypes.create_string_buffer(len(data))
         out = wintypes.ULONG()
         if self.bc.BCryptDecrypt(self.key, src, len(data), None, None, 0, dst, len(data), ctypes.byref(out), 0):
             raise OSError('BCryptDecrypt')
-        return _swap32(dst.raw[:out.value])
+        return _swap32(dst.raw[:out.value]) if self.swap else dst.raw[:out.value]
 
 
 # --------------------------------------------------------------------------- Oodle
@@ -73,6 +74,72 @@ class _Oodle:
 
 
 # --------------------------------------------------------------------------- pak
+
+# --------------------------------------------------------------------------- half-encrypted IoStore mods
+
+_TOC_MAGIC = b'-==--==--==--==-'
+
+
+def repair_half_encrypted(utoc: str, key_hex: str = AES_KEY_HEX, allowed=lambda: True) -> bool:
+    """Some mod tools encrypt a container's data blocks but leave its directory index in clear while the .utoc
+    still says "encrypted": the game copes, retoc does not (it panics decrypting the index). Rewrite such a
+    container as a plain one: data blocks decrypted, flag cleared. Returns True when the files were rewritten.
+    allowed() is asked only when a repair is needed (e.g. False while the game runs)."""
+    with open(utoc, 'rb') as f:
+        d = f.read(144)
+        if len(d) < 144 or d[:16] != _TOC_MAGIC or not d[80] & 2:           # most mods: not encrypted, done
+            return False
+        d += f.read()
+    if len(d) < 144 or d[:16] != _TOC_MAGIC or not d[80] & 2 or d[80] & 4:       # not encrypted, or signed
+        return False
+    ver = d[16]
+    hs, n, nb, bs, nm, ml, cbs, dis, parts = struct.unpack_from('<9I', d, 20)
+    seeds = struct.unpack_from('<I', d, 84)[0] if ver >= 4 else 0
+    nohash = struct.unpack_from('<I', d, 96)[0] if ver >= 5 else 0
+    if parts != 1 or bs != 12 or dis < 13:
+        return False
+    blocks_at = hs + n * 12 + n * 10 + seeds * 4 + nohash * 4
+    dir_at = blocks_at + nb * bs + nm * ml
+    if d[dir_at:dir_at + 13] != b'\x0a\x00\x00\x00../../../':     # index really encrypted: a normal container
+        return False
+    ucas = utoc[:-5] + '.ucas'
+    if not os.path.exists(ucas) or not allowed():
+        return False
+    aes = _Aes(bytes.fromhex(key_hex), swap=False)
+    blocks = []
+    for i in range(nb):
+        b = d[blocks_at + i * 12:blocks_at + i * 12 + 12]
+        blocks.append((int.from_bytes(b[0:5], 'little'), _align16(int.from_bytes(b[5:8], 'little')), b[11]))
+    tmp_cas, tmp_toc = ucas + '.fix', utoc + '.fix'
+    try:
+        import shutil
+        shutil.copyfile(ucas, tmp_cas)
+        with open(tmp_cas, 'r+b') as f:
+            checked = False
+            for off, size, method in blocks:
+                f.seek(off)
+                raw = f.read(size)
+                if len(raw) != size:
+                    raise ValueError('bloc hors du fichier')
+                plain = aes.decrypt(raw)
+                if method and not checked:          # an Oodle block must start with 0x8C once decrypted
+                    if plain[0] != 0x8C:
+                        raise ValueError('clé différente')
+                    checked = True
+                f.seek(off)
+                f.write(plain)
+        t = bytearray(d)
+        t[80] &= ~2 & 0xFF
+        with open(tmp_toc, 'wb') as f:
+            f.write(t)
+        os.replace(tmp_cas, ucas)
+        os.replace(tmp_toc, utoc)
+        return True
+    finally:
+        for x in (tmp_cas, tmp_toc):
+            if os.path.exists(x):
+                os.remove(x)
+
 
 def encrypted_bytes(path: str) -> int:
     """Marvel Rivals encrypts only the start of each entry; the length comes from a BLAKE3 of the path."""
