@@ -2878,8 +2878,31 @@ class ModsManager(tk.Frame):
     def _tkey(key):
         return key[4:] if key.startswith('mod:') else key
 
+    # words in a mod's name that say it is adult content: such mods get the NSFW tag on their own
+    NSFW_WORDS = re.compile(
+        r'nsfw|nude|naked|topless|bottomless|skimpy|lewd|sexy|thicc|nipple|(?<![a-z])nip(?![a-z])|areola|pubic|heavybush'
+        r'|lingerie|panty|panties|thong|horny|nympho|degenerate|moans|jiggle|exposed|sheer|bodyreshape|body.?reshape'
+        r'|top.?heavy|bottom.?heavy|tease|sinful|hentai|ecchi|r18|18\+|bodywriting|wetskin|cumin|mommy|babe(?![a-z])'
+        r'|remove.?his.?balls|seethrough|see.?through|bikini|underwear|oppai|busty|boob',
+        re.I)
+
+    def auto_nsfw(self, key):
+        """True when the mod's file name or its label says it is adult content."""
+        k = self._tkey(key)
+        if not k or k.startswith('vanilla:'):
+            return False
+        try:
+            label = self.app.mod_label(k)
+        except Exception:
+            label = ''
+        return bool(self.NSFW_WORDS.search(k) or self.NSFW_WORDS.search(label or ''))
+
     def tags_of(self, key):
-        return self.app.settings.get('tags', {}).get(self._tkey(key), [])
+        tags = self.app.settings.get('tags', {})
+        k = self._tkey(key)
+        if k in tags:                           # tags the user set (an empty list = they removed the automatic one)
+            return tags[k]
+        return ['NSFW'] if self.auto_nsfw(key) else []
 
     def all_tags(self):
         used = {tg for lst in self.app.settings.get('tags', {}).values() for tg in lst}
@@ -2983,6 +3006,8 @@ class ModsManager(tk.Frame):
             tags = app.settings.setdefault('tags', {})
             if sel:
                 tags[tk_key] = sel
+            elif self.auto_nsfw(key):           # keep an empty list, or the automatic NSFW tag comes back
+                tags[tk_key] = []
             else:
                 tags.pop(tk_key, None)
             app.save_settings()
