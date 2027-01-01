@@ -213,15 +213,22 @@ class Contents:
         except Exception as e:
             self.log(f'  .pak illisible : {e}')
             return
+        root = os.path.join(out, 'pak')
+
+        def local(q):          # never outside the extraction folder, whatever the path stored in the .pak
+            parts = [x for x in q.replace('\\', '/').split('/') if x not in ('', '.', '..') and ':' not in x]
+            return os.path.join(root, *parts) if parts else None
         for p in pk.entries:
             if p.endswith('.uexp') or p.endswith('.ubulk'):
                 continue
-            f = os.path.join(out, 'pak', p)
+            f = local(p)
+            if not f:
+                continue
             os.makedirs(os.path.dirname(f), exist_ok=True)
             try:
                 for q in (p, p[:-7] + '.uexp', p[:-7] + '.ubulk') if p.endswith('.uasset') else (p,):
                     if q in pk.entries:
-                        open(os.path.join(out, 'pak', q), 'wb').write(pk.read(q))
+                        open(local(q), 'wb').write(pk.read(q))
             except Exception as e:
                 self.log(f'  {p} : {e}')
                 continue
@@ -556,6 +563,29 @@ def render_mesh(pts, tris, yaw=1.5708, pitch=0.0, size=640, zoom=1.0, bg=(20, 22
 
 
 # ----------------------------------------------------------------------------------------------- mods folder
+def ui_previews(retoc, paks: str, files: dict, oodle: str, dest: str, max_n: int = 8, size: int = 128) -> list[str]:
+    """Small PNG pictures of the interface images (icons, portraits…) a mod changes, saved in dest. Returns their paths."""
+    os.makedirs(dest, exist_ok=True)
+    c = Contents(retoc, paks, files, oodle, log=lambda *a: None).load()
+    out = []
+    try:
+        items = c.by_kind('ui') or c.by_kind('texture')
+        for n, it in enumerate(items[:max_n]):
+            if not it.file:
+                continue
+            try:
+                im, _ = decode_texture(it.file, 512)
+            except Exception:
+                continue
+            im.thumbnail((size, size))
+            p = os.path.join(dest, f'{n:02d}.png')
+            im.save(p)
+            out.append(p)
+    finally:
+        c.close()
+    return out
+
+
 def list_mods(mods_dir: str) -> dict:
     """base name -> {'pak': .., 'utoc': .., 'ucas': ..} for every mod in ~mods, switched off ones included
     (their .bak_repak stands for the .pak), so a mod can be looked at before turning it on."""

@@ -1762,6 +1762,7 @@ class ModsManager(tk.Frame):
         self.only_fav = False
         self.tag_filter = None
         self.skin_filter = {}        # hero -> the one skin whose outfits are shown
+        self.ui_prev, self.ui_todo = {}, []   # interface mods: base -> pictures of the images they change
         self.stars, self.pics, self.opt_rows = {}, {}, {}
         self.name_lbls, self.hero_grids = [], {}
         self._sig = None
@@ -2255,9 +2256,96 @@ class ModsManager(tk.Frame):
         if trash:
             can = ink.icon(ix, y + 1, '🗑', bp, FAINT)
             ink.bind([can], click=lambda e: self.delete_item(a), menu=menu, tip='Supprimer ce mod (vers la Corbeille)')
+            ix += bp + 14
+        if trash or link:
+            lo = ink.icon(ix, y + 1, '🔍', bp, FAINT)
+            ink.bind([lo], click=lambda e: self.app.open_explorer(a.base), menu=menu,
+                     tip='Voir ce que ce mod change : images, sons (à écouter), modèles 3D…')
         if not waits:
             self.opt_rows.setdefault(a.base, []).append((box, lbl, bp))
-        return max(ink.bottom(lbl), y + bp + 2) + 3
+        bottom = max(ink.bottom(lbl), y + bp + 2) + 3
+        if a.kind == 'interface' and a.complete and not a.error:
+            bottom = self._draw_ui_strip(x + bp + 8, bottom, w - bp - 8, a)
+        return bottom
+
+    # ------------------------------------------------------------ pictures of interface mods
+    def _ui_dir(self, a):
+        f = a.files.get('.utoc') or a.files.get('.pak') or next(iter(a.files.values()))
+        try:
+            st = os.stat(f)
+        except OSError:
+            return None
+        return os.path.join(mr_assets.CACHE, 'ui', f'{re.sub(r"[^A-Za-z0-9_.-]", "_", a.base)}_{st.st_size}_{int(st.st_mtime)}')
+
+    def _ui_pictures(self, a):
+        """Pictures of the images an interface mod changes: list of paths, or None while they are being made."""
+        d = self._ui_dir(a)
+        if d is None:
+            return []
+        if a.base in self.ui_prev and self.ui_prev[a.base][0] == d:
+            return self.ui_prev[a.base][1]
+        if os.path.exists(os.path.join(d, 'done')):
+            pics = sorted(os.path.join(d, x) for x in os.listdir(d) if x.endswith('.png'))
+            self.ui_prev[a.base] = (d, pics)
+            return pics
+        if a.base not in [b for b, _ in self.ui_todo]:
+            self.ui_todo.append((a.base, d))
+            if len(self.ui_todo) == 1:
+                self.after(300, self._ui_next)
+        return None
+
+    def _ui_next(self):
+        if not self.ui_todo or not self.winfo_exists():
+            return
+        base, d = self.ui_todo[0]
+        e = self.entries.get(base)
+        app = self.app
+        files = {k.lstrip('.'): v for k, v in (e.files.items() if e else [])}
+        if 'pak' not in files:
+            off = next((v for k, v in files.items() if k not in ('utoc', 'ucas')), None)
+            if off:
+                files['pak'] = off
+        files = {k: v for k, v in files.items() if k in ('pak', 'utoc', 'ucas')}
+
+        def job():
+            try:
+                shutil.rmtree(d, ignore_errors=True)
+                pics = mr_explore.ui_previews(app.retoc, app.paks_var.get(), files, app.oodle_dll(), d)
+                open(os.path.join(d, 'done'), 'w').close()
+            except Exception:
+                pics = []
+
+            def done():
+                self.ui_prev[base] = (d, pics)
+                if self.ui_todo and self.ui_todo[0][0] == base:
+                    self.ui_todo.pop(0)
+                if self.winfo_exists():
+                    if pics and self.view == 'outfits':
+                        self.fill()
+                    if self.ui_todo:
+                        self.after(100, self._ui_next)
+            app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _draw_ui_strip(self, x, y, w, a):
+        """A row of small pictures of what an interface mod changes, under its line; returns the y below."""
+        ink, s = self.ink, self.app.scale
+        pics = self._ui_pictures(a)
+        if pics is None:
+            t = ink.text(x, y, 'Aperçu des images en préparation…', (FONT, 8), FAINT)
+            return ink.bottom(t) + 4
+        if not pics:
+            return y
+        side = int(56 * s)
+        px = x
+        for p in pics:
+            if px + side > x + w:
+                break
+            ph = self.app.img.get(p, 56, 6)
+            iid = ink.image(px, y, ph)
+            ink.bind([iid], click=lambda e: self.app.open_explorer(a.base), tip='Clic : voir les images en grand')
+            px += side + int(6 * s)
+        return y + side + int(6 * s)
 
     def _option_menu(self, a, event):
         m = tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0,
