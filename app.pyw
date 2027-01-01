@@ -1,5 +1,6 @@
 """SkinShift (ex MR Skin Retarget) — move a Marvel Rivals skin mod onto another skin of the same hero."""
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -26,6 +27,7 @@ import mr_migrate  # noqa: E402
 import mr_pak  # noqa: E402
 import mr_sound  # noqa: E402
 import mr_thumbs  # noqa: E402
+import mr_ui  # noqa: E402
 import mr_update  # noqa: E402
 
 try:
@@ -599,6 +601,8 @@ class App(tk.Tk):
         Button(hin, '📁  ~mods', lambda: self.open_folder(os.path.join(self.paks_var.get(), '~mods')),
                primary=False, width=100, height=34, font_size=9, bg=HEAD).pack(side='right', padx=6)
         Button(hin, '🔍  Explorer', lambda: self.open_explorer(), primary=False, width=110, height=34, font_size=9,
+               bg=HEAD).pack(side='right', padx=6)
+        Button(hin, '🖼  Interface', lambda: self.open_ui_editor(), primary=False, width=116, height=34, font_size=9,
                bg=HEAD).pack(side='right', padx=6)
         Button(hin, '⟳', lambda: self.reload_game(), primary=False, width=40, height=34, font_size=12, bg=HEAD).pack(side='right', padx=6)
         self.warn_chip = tk.Label(hin, text='', bg='#2b2310', fg=GOLD, font=(FONT_D, 9, 'bold'), padx=10, pady=6, cursor='hand2')
@@ -1561,6 +1565,16 @@ class App(tk.Tk):
             self.explorer = w = Explorer(self)
         if base:
             w.open_mod(base)
+
+    def open_ui_editor(self, hero=None):
+        if not self.retoc or not self.paks_var.get():
+            messagebox.showinfo(APP_NAME, 'Le jeu n\'est pas encore chargé.')
+            return
+        w = getattr(self, 'ui_editor', None)
+        if w is not None and w.winfo_exists():
+            w.deiconify(); w.lift()
+        else:
+            self.ui_editor = UiEditor(self, hero)
 
     def open_manager(self):
         self.show_page('mods')
@@ -4256,6 +4270,527 @@ class ImageViewer(tk.Toplevel):
         self.ox += e.x - self._last[0]; self.oy += e.y - self._last[1]
         self._last = (e.x, e.y)
         self.draw()
+
+
+class UiEditor(tk.Toplevel):
+    """Make an interface pack: browse the game's interface pictures (portraits, icons, kill banners…), put your
+    own pictures in their place, and SkinShift builds the mod in ~mods."""
+
+    PAGE = 48
+    THUMB = 104
+    MODES = [('cover', 'Remplir (recadre)'), ('contain', 'Tout montrer'), ('stretch', 'Étirer')]
+    IMG_TYPES = [('Images', '*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tga *.dds'), ('Tous', '*.*')]
+
+    def __init__(self, app, hero=None):
+        super().__init__(app)
+        self.app = app
+        s = app.scale
+        self.title(f'{APP_NAME} — Créateur d\'interface')
+        self.configure(bg=BG)
+        self.geometry(f'{int(1320 * s)}x{int(860 * s)}')
+        self.minsize(int(1160 * s), int(700 * s))
+        ico = os.path.join(HERE, 'assets', 'logo.ico')
+        if os.path.exists(ico):
+            try:
+                self.iconbitmap(ico)
+            except tk.TclError:
+                pass
+        self.after(10, lambda: App._dark_titlebar(self))
+        self.cache = os.path.join(mr_assets.CACHE, 'ui_game')
+        os.makedirs(self.cache, exist_ok=True)
+        try:
+            self.meta = json.load(open(os.path.join(self.cache, 'meta.json'), encoding='utf-8'))
+        except (OSError, ValueError):
+            self.meta = {}                  # path -> [format, width, height]
+        self.ix = None                      # mr_ui.UiIndex
+        self.ex = None                      # mr_ui.Extractor
+        self.items = []                     # paths shown (filtered)
+        self.page = 0
+        self.sel = None
+        self.edits = {}                     # path -> dict(src, mode, name)
+        self.pack = None
+        self.photos = {}
+        self.gen = 0
+        self.busy = False
+        self.hero = hero
+        Explorer._style(self)
+        self._build()
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.status('Lecture de la liste des images du jeu…')
+        threading.Thread(target=self._load_index, daemon=True).start()
+
+    # ------------------------------------------------------------ layout
+    def _build(self):
+        s = self.app.scale
+        top = tk.Frame(self, bg='#12141c')
+        top.pack(fill='x')
+        tk.Label(top, image=self.app._logo(30), bg='#12141c').pack(side='left', padx=(18, 10), pady=10)
+        tk.Label(top, text='CRÉATEUR D\'INTERFACE', bg='#12141c', fg=TEXT, font=(FONT_TITLE, 16)).pack(side='left')
+        tk.Label(top, text='  remplace les portraits, icônes et images du jeu par les tiennes',
+                 bg='#12141c', fg=MUTED, font=(FONT, 9)).pack(side='left')
+        tk.Frame(self, bg=ACCENT, height=2).pack(fill='x')
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill='both', expand=True, padx=16, pady=14)
+
+        left = tk.Frame(body, bg=PANEL, width=int(320 * s))
+        left.pack(side='left', fill='y')
+        left.pack_propagate(False)
+
+        def title(text, pad=(14, 6)):
+            tk.Label(left, text=text, bg=PANEL, fg=TEXT, font=(FONT_TITLE, 12)).pack(anchor='w', padx=14, pady=pad)
+
+        def entry(var, parent=left):
+            b = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+            tk.Entry(b, textvariable=var, bg=CARD, fg=TEXT, insertbackground=TEXT, relief='flat',
+                     font=(FONT, 10)).pack(fill='x', padx=8, ipady=4)
+            return b
+        title('MON PACK')
+        self.pack_var = tk.StringVar()
+        self.pack_cb = ttk.Combobox(left, textvariable=self.pack_var, state='readonly', style='Dark.TCombobox')
+        self.pack_cb.pack(fill='x', padx=14)
+        self.pack_cb.bind('<<ComboboxSelected>>', lambda e: self.open_pack())
+        tk.Label(left, text='Nom du pack', bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor='w', padx=14, pady=(8, 2))
+        self.name_var = tk.StringVar(value='Mon interface')
+        entry(self.name_var).pack(fill='x', padx=14)
+        self.count_lbl = tk.Label(left, text='', bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w', justify='left',
+                                  wraplength=int(290 * s))
+        self.count_lbl.pack(fill='x', padx=14, pady=(8, 6))
+        self.make_btn = Button(left, '💾  Créer le pack', self.make_pack, width=int(290 * s), height=40, font_size=10)
+        self.make_btn.pack(padx=14)
+        tk.Frame(left, bg=LINE, height=1).pack(fill='x', padx=14, pady=(14, 0))
+        title('CHERCHER')
+        self.hero_var = tk.StringVar()
+        self.hero_cb = ttk.Combobox(left, textvariable=self.hero_var, state='readonly', style='Dark.TCombobox')
+        self.hero_cb.pack(fill='x', padx=14)
+        self.hero_cb.bind('<<ComboboxSelected>>', lambda e: self.refilter())
+        self.q_var = tk.StringVar()
+        self.q_var.trace_add('write', lambda *a: self._later_filter())
+        entry(self.q_var).pack(fill='x', padx=14, pady=(6, 0))
+        self.mine_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(left, text='Seulement mes images', variable=self.mine_var, command=self.refilter, bg=PANEL,
+                       fg=MUTED, selectcolor=CARD, activebackground=PANEL, activeforeground=TEXT,
+                       font=(FONT, 9)).pack(anchor='w', padx=10, pady=(4, 0))
+        title('CATÉGORIES', pad=(10, 6))
+        f, self.cat_tv = Explorer.tree(self, left, ('Catégorie', 'Images'), (210, 60), height=14)
+        f.pack(fill='both', expand=True, padx=14, pady=(0, 14))
+        self.cat_tv.bind('<<TreeviewSelect>>', lambda e: self.refilter())
+
+        right = tk.Frame(body, bg=PANEL)
+        right.pack(side='left', fill='both', expand=True, padx=(12, 0))
+        hb = tk.Frame(right, bg=PANEL)
+        hb.pack(fill='x', padx=16, pady=(12, 4))
+        self.title_lbl = tk.Label(hb, text='', bg=PANEL, fg=TEXT, font=(FONT_TITLE, 15), anchor='w')
+        self.title_lbl.pack(side='left')
+        self.next_btn = Button(hb, '▶', lambda: self.go(1), primary=False, width=40, height=30, font_size=10)
+        self.next_btn.pack(side='right')
+        self.page_lbl = tk.Label(hb, text='', bg=PANEL, fg=MUTED, font=(FONT, 9))
+        self.page_lbl.pack(side='right', padx=8)
+        self.prev_btn = Button(hb, '◀', lambda: self.go(-1), primary=False, width=40, height=30, font_size=10)
+        self.prev_btn.pack(side='right')
+        self.grid = Scrollable(right)
+        self.grid.pack(fill='both', expand=True, padx=16)
+        self.gc = self.grid.canvas
+        self.grid.inner.configure(height=1)
+        self.gc.bind('<Configure>', lambda e: (self.gc.itemconfigure(self.grid.win, width=e.width), self.draw_grid()), add='+')
+
+        det = tk.Frame(right, bg=PANEL)
+        det.pack(fill='x', padx=16, pady=(10, 14))
+        self.prev_orig = tk.Label(det, bg='#101218', width=int(200 * s), height=int(200 * s))
+        self.prev_orig.pack(side='left')
+        self.prev_mine = tk.Label(det, bg='#101218', width=int(200 * s), height=int(200 * s))
+        self.prev_mine.pack(side='left', padx=10)
+        col = tk.Frame(det, bg=PANEL)
+        col.pack(side='left', fill='both', expand=True)
+        self.info_lbl = tk.Label(col, text='', bg=PANEL, fg=TEXT, font=(FONT, 10, 'bold'), anchor='w', justify='left',
+                                 wraplength=int(420 * s))
+        self.info_lbl.pack(fill='x')
+        self.sub_lbl = tk.Label(col, text='', bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w', justify='left',
+                                wraplength=int(420 * s))
+        self.sub_lbl.pack(fill='x', pady=(2, 8))
+        row = tk.Frame(col, bg=PANEL)
+        row.pack(fill='x')
+        self.rep_btn = Button(row, '📂  Mettre mon image…', self.replace, width=int(190 * s), height=34, font_size=9)
+        self.rep_btn.pack(side='left')
+        self.undo_btn = Button(row, '↺  Remettre l\'original', self.undo, primary=False, width=int(170 * s), height=34, font_size=9)
+        self.undo_btn.pack(side='left', padx=6)
+        self.exp_btn = Button(row, '💾  PNG', self.export, primary=False, width=int(80 * s), height=34, font_size=9)
+        self.exp_btn.pack(side='left')
+        mr = tk.Frame(col, bg=PANEL)
+        mr.pack(fill='x', pady=(10, 0))
+        tk.Label(mr, text='Si la forme diffère :', bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side='left')
+        self.mode_var = tk.StringVar(value='cover')
+        for k, t in self.MODES:
+            tk.Radiobutton(mr, text=t, value=k, variable=self.mode_var, command=self.mode_changed, bg=PANEL, fg=TEXT,
+                           selectcolor=CARD, activebackground=PANEL, activeforeground=TEXT,
+                           font=(FONT, 9)).pack(side='left', padx=4)
+        self.status_lbl = tk.Label(col, text='', bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w', justify='left',
+                                   wraplength=int(440 * s))
+        self.status_lbl.pack(fill='x', pady=(10, 0))
+        self.show_detail()
+        self.update_count()
+
+    def status(self, text, color=MUTED):
+        if self.winfo_exists():
+            self.status_lbl.configure(text=text, fg=color)
+
+    def close(self):
+        self.gen += 1
+        json.dump(self.meta, open(os.path.join(self.cache, 'meta.json'), 'w', encoding='utf-8'))
+        if self.ex:
+            self.ex.close()              # quick: hardlinks and a few small files
+        self.destroy()
+
+    # ------------------------------------------------------------ index and filters
+    def _load_index(self):
+        try:
+            ix, err = mr_ui.UiIndex(self.app.retoc, self.app.paks_var.get()), None
+        except Exception as ex:
+            ix, err = None, str(ex)
+
+        def done():
+            if not self.winfo_exists():
+                return
+            if err:
+                self.status(f'Impossible de lire les images du jeu : {err}', WARN)
+                return
+            self.ix = ix
+            self.ex = mr_ui.Extractor(self.app.retoc, self.app.paks_var.get())
+            ids = sorted({h for p in ix.paths for h in mr_ui.heroes_in(p)} & set(self.app.assets.heroes))
+            self.heroes = [('Tous les héros', None)] + sorted(((self.app.hero_name(h), h) for h in ids),
+                                                             key=lambda t: t[0].lower())
+            self.hero_cb.configure(values=[n for n, _ in self.heroes])
+            self.hero_var.set(self.app.hero_name(self.hero) if self.hero in ids else 'Tous les héros')
+            tv = self.cat_tv
+            for i, (label, _) in enumerate(mr_ui.GROUPS):
+                tv.insert('', 'end', iid=str(i), values=(label, len(ix.groups.get(label, []))))
+            self.fill_packs()
+            tv.selection_set('0')
+            self.status('Clique sur une image pour la voir, puis « Mettre mon image… ».')
+        self.app.ui(done)
+
+    def _later_filter(self):
+        if getattr(self, '_fjob', None):
+            self.after_cancel(self._fjob)
+        self._fjob = self.after(300, self.refilter)
+
+    def refilter(self):
+        self._fjob = None
+        if not self.ix:
+            return
+        sel = self.cat_tv.selection()
+        group = mr_ui.GROUPS[int(sel[0])][0] if sel else None
+        hero = next((h for n, h in self.heroes if n == self.hero_var.get()), None)
+        q = self.q_var.get()
+        if self.mine_var.get():
+            self.items = sorted(self.edits)
+        else:
+            self.items = self.ix.find(None if q.strip() else group, hero, q)
+        self.title_lbl.configure(text='Mes images' if self.mine_var.get() else
+                                 (f'Recherche : {q.strip()}' if q.strip() else (group or 'Images')))
+        self.page = 0
+        self.show_page()
+
+    def go(self, d):
+        n = max(1, -(-len(self.items) // self.PAGE))
+        self.page = max(0, min(n - 1, self.page + d))
+        self.show_page()
+
+    def page_items(self):
+        return self.items[self.page * self.PAGE:(self.page + 1) * self.PAGE]
+
+    # ------------------------------------------------------------ thumbnails
+    def _thumb_file(self, path):
+        return os.path.join(self.cache, hashlib.sha1(path.encode()).hexdigest()[:20] + '.png')
+
+    def show_page(self):
+        n = max(1, -(-len(self.items) // self.PAGE))
+        self.page_lbl.configure(text=f'{len(self.items)} image(s) · page {self.page + 1}/{n}')
+        self.prev_btn.set_enabled(self.page > 0)
+        self.next_btn.set_enabled(self.page < n - 1)
+        self.gc.yview_moveto(0)
+        self.draw_grid()
+        todo = [p for p in self.page_items() if not os.path.exists(self._thumb_file(p)) or p not in self.meta]
+        if todo:
+            self.gen += 1
+            gen = self.gen
+            threading.Thread(target=self._make_thumbs, args=(todo, gen), daemon=True).start()
+
+    def _make_thumbs(self, paths, gen):
+        try:
+            got = self.ex.get(paths)
+        except Exception as ex:
+            self.app.ui(lambda m=str(ex): self.status(f'Images non lues : {m}', WARN))
+            return
+        for p in paths:
+            if gen != self.gen:
+                return
+            f = got.get(p)
+            if not f:
+                self.meta[p] = ['?', 0, 0]
+                continue
+            try:
+                fmt, w, h = mr_ui.info(f)
+                im, _ = mr_explore.decode_texture(f, 512)
+                im.thumbnail((160, 160))
+                im.save(self._thumb_file(p))
+                self.meta[p] = [fmt, w, h]
+            except Exception:
+                self.meta[p] = ['?', 0, 0]
+        self.app.ui(lambda: gen == self.gen and self.winfo_exists() and self.draw_grid())
+
+    def _photo(self, file, size, key=None):
+        k = (key or file, size)
+        if k in self.photos:
+            return self.photos[k]
+        if not file or not os.path.exists(file):
+            return None
+        im = Image.open(file).convert('RGBA')
+        im.thumbnail((size, size))
+        bg = Image.new('RGBA', (size, size), '#101218')
+        bg.alpha_composite(im, ((size - im.width) // 2, (size - im.height) // 2))
+        self.photos[k] = ph = ImageTk.PhotoImage(bg)
+        return ph
+
+    def draw_grid(self):
+        c = self.gc
+        c.delete('cell')
+        s = self.app.scale
+        T = int(self.THUMB * s)
+        cw, chh = T + int(14 * s), T + int(34 * s)
+        W = max(cw, c.winfo_width())
+        cols = max(1, W // cw)
+        items = self.page_items()
+        for i, p in enumerate(items):
+            x, y = (i % cols) * cw + 4, (i // cols) * chh + 4
+            mine = p in self.edits
+            border = OK if mine else (ACCENT if p == self.sel else LINE)
+            c.create_rectangle(x, y, x + T + 4, y + T + 4, outline=border, width=2 if (mine or p == self.sel) else 1,
+                               fill='#101218', tags=('cell', f'c{i}'))
+            src = self.edits[p]['src'] if mine else self._thumb_file(p)
+            ph = self._photo(src, T, key=('mine', src, self.edits[p]['mode']) if mine else None)
+            if ph:
+                c.create_image(x + 2, y + 2, image=ph, anchor='nw', tags=('cell', f'c{i}'))
+            else:
+                c.create_text(x + T / 2, y + T / 2, text='…', fill=FAINT, font=(FONT, 14), tags=('cell', f'c{i}'))
+            name = p.rsplit('/', 1)[-1][:-7]
+            c.create_text(x + T / 2 + 2, y + T + 16 * s, text=name[:18] + ('…' if len(name) > 18 else ''),
+                          fill=OK if mine else MUTED, font=(FONT, 7), tags=('cell', f'c{i}'))
+            c.tag_bind(f'c{i}', '<Button-1>', lambda e, p=p: self.select(p))
+            c.tag_bind(f'c{i}', '<Double-1>', lambda e, p=p: (self.select(p), self.replace()))
+        rows = -(-len(items) // cols)
+        self.grid.inner.configure(height=max(1, rows * chh + 8))
+        if not items and self.ix:
+            c.create_text(W / 2, 60, text='Aucune image ici.', fill=FAINT, font=(FONT, 10), tags='cell')
+
+    # ------------------------------------------------------------ one picture
+    def select(self, p):
+        self.sel = p
+        self.draw_grid()
+        self.show_detail()
+
+    def show_detail(self):
+        p = self.sel
+        s = self.app.scale
+        size = int(200 * s)
+        e = self.edits.get(p) if p else None
+        for b in (self.rep_btn, self.exp_btn):
+            b.set_enabled(bool(p))
+        self.undo_btn.set_enabled(bool(e))
+        if not p:
+            self.prev_orig.configure(image='', text='')
+            self.prev_mine.configure(image='', text='')
+            self.info_lbl.configure(text='Choisis une image dans la grille')
+            self.sub_lbl.configure(text='Double-clic : mettre ton image directement.')
+            return
+        fmt, w, h = self.meta.get(p, ['?', 0, 0])
+        self.info_lbl.configure(text=p.rsplit('/', 1)[-1][:-7])
+        self.sub_lbl.configure(text=f'{w}×{h} · {fmt[3:] if fmt != "?" else "?"} · {mr_ui.group_of(p)}\n{p[len("Marvel/Content/"):]}')
+        ph = self._photo(self._thumb_file(p), size)
+        self.prev_orig.configure(image=ph or '', text='' if ph else 'original…', fg=FAINT, compound='center')
+        self.prev_orig.image = ph
+        if e:
+            self.mode_var.set(e['mode'])
+            try:
+                im = mr_ui.fit(Image.open(e['src']), w or 256, h or 256, e['mode'])
+                im.thumbnail((size, size))
+                bg = Image.new('RGBA', (size, size), '#101218')
+                bg.alpha_composite(im, ((size - im.width) // 2, (size - im.height) // 2))
+                ph2 = ImageTk.PhotoImage(bg)
+            except Exception:
+                ph2 = None
+            self.prev_mine.configure(image=ph2 or '', text='' if ph2 else 'image illisible', fg=WARN, compound='center')
+            self.prev_mine.image = ph2
+        else:
+            self.prev_mine.configure(image='', text='ton image ici', fg=FAINT, compound='center')
+            self.prev_mine.image = None
+
+    def replace(self):
+        p = self.sel
+        if not p:
+            return
+        fmt = self.meta.get(p, ['?'])[0]
+        if fmt not in mr_ui.WRITABLE and fmt != '?':
+            self.status(f'Cette image est en {fmt[3:]} : pas encore gérée.', WARN)
+            return
+        f = filedialog.askopenfilename(parent=self, title='Ton image', filetypes=self.IMG_TYPES)
+        if not f:
+            return
+        try:
+            Image.open(f).verify()
+        except Exception:
+            self.status('Ce fichier n\'est pas une image lisible.', WARN)
+            return
+        self.edits[p] = dict(src=f, mode=self.mode_var.get(), name=os.path.basename(f))
+        self.status(f'Image mise : {os.path.basename(f)}. Elle sera mise à la taille de l\'originale.', OK)
+        self.draw_grid()
+        self.show_detail()
+        self.update_count()
+
+    def mode_changed(self):
+        e = self.edits.get(self.sel)
+        if e:
+            e['mode'] = self.mode_var.get()
+            self.draw_grid()
+            self.show_detail()
+
+    def undo(self):
+        if self.sel in self.edits:
+            del self.edits[self.sel]
+            self.draw_grid()
+            self.show_detail()
+            self.update_count()
+            self.status('Image d\'origine remise.')
+
+    def export(self):
+        p = self.sel
+        if not p:
+            return
+        out = filedialog.asksaveasfilename(parent=self, defaultextension='.png', filetypes=[('PNG', '*.png')],
+                                           initialfile=p.rsplit('/', 1)[-1][:-7] + '.png')
+        if not out:
+            return
+        self.status('Export…')
+
+        def job():
+            try:
+                f = self.ex.get([p]).get(p)
+                im, _ = mr_explore.decode_texture(f, 8192)
+                im.save(out)
+                msg, col = f'Enregistré : {out}', OK
+            except Exception as ex:
+                msg, col = f'Export impossible : {ex}', WARN
+            self.app.ui(lambda: self.status(msg, col))
+        threading.Thread(target=job, daemon=True).start()
+
+    # ------------------------------------------------------------ packs
+    def mods_dir(self):
+        return os.path.join(self.app.paks_var.get(), '~mods')
+
+    def _own_packs(self):
+        d = self.mods_dir()
+        out = []
+        for f in sorted(os.listdir(d)) if os.path.isdir(d) else ():
+            b, x = os.path.splitext(f)
+            if b.startswith('SkinShift_UI_') and x.lower() == '.utoc':
+                out.append(b)
+        return out
+
+    def fill_packs(self):
+        self.packs = self._own_packs()
+        self.pack_cb.configure(values=['➕ Nouveau pack'] + [self.app.mod_label(b) for b in self.packs])
+        self.pack_cb.current(self.packs.index(self.pack) + 1 if self.pack in self.packs else 0)
+
+    def open_pack(self):
+        i = self.pack_cb.current()
+        if self.edits and not messagebox.askyesno(APP_NAME, 'Tes images pas encore mises dans un pack seront oubliées. '
+                                                  'Continuer ?', parent=self):
+            self.fill_packs()
+            return
+        self.edits.clear()
+        if i <= 0:
+            self.pack = None
+            self.name_var.set('Mon interface')
+        else:
+            self.pack = self.packs[i - 1]
+            self.name_var.set(self.app.mod_label(self.pack))
+            self.edits.update(mr_ui.load_project(mr_assets.CACHE, self.pack))
+            if not self.edits:
+                self.status('Les images de ce pack ne sont pas dans ton cache : il ne peut pas être modifié ici.', WARN)
+        self.update_count()
+        if self.edits:
+            self.mine_var.set(True)
+        self.refilter()
+        self.show_detail()
+
+    def update_count(self):
+        self.count_lbl.configure(text=f'{len(self.edits)} image(s) remplacée(s).' if self.edits
+                                 else 'Aucune image remplacée pour l\'instant.')
+        self.make_btn.set_enabled(bool(self.edits) and not self.busy)
+
+    def make_pack(self):
+        if not self.edits or self.busy:
+            return
+        name = self.name_var.get().strip() or 'Mon interface'
+        base = mr_ui.mod_base(name)
+        if mr_manage.game_running():
+            messagebox.showwarning(APP_NAME, 'Le jeu est ouvert.\nFerme Marvel Rivals, puis clique de nouveau sur '
+                                   '« Créer le pack ».', parent=self)
+            return
+        if base in self._own_packs() and base != self.pack and not messagebox.askyesno(
+                APP_NAME, f'Un pack « {self.app.mod_label(base)} » existe déjà. Le remplacer ?', parent=self):
+            return
+        self.busy = True
+        self.update_count()
+        edits = {p: dict(e) for p, e in self.edits.items()}
+        self.status(f'Création du pack ({len(edits)} image(s))…')
+
+        def job():
+            try:
+                got = self.ex.get(list(edits))
+                miss = [p for p in edits if p not in got]
+                if miss:
+                    raise RuntimeError('images introuvables dans le jeu : ' + ', '.join(m.rsplit('/', 1)[-1] for m in miss[:3]))
+                files = {p: mr_ui.patch(got[p], Image.open(e['src']), e['mode']) for p, e in edits.items()}
+                out = mr_ui.build_mod(self.app.retoc, self.app.paks_var.get(), self.mods_dir(), name, files)
+                mr_ui.save_project(mr_assets.CACHE, base, edits)
+                res = (out, None)
+            except Exception as ex:
+                res = (None, str(ex))
+
+            def done():
+                self.busy = False
+                out, err = res
+                if not self.winfo_exists():
+                    return
+                self.update_count()
+                if err:
+                    self.status(f'Pack pas créé : {err}', WARN)
+                    messagebox.showerror(APP_NAME, f'Le pack n\'a pas pu être créé :\n{err}', parent=self)
+                    return
+                self.app.settings.setdefault('mod_labels', {})[base] = name
+                self.app.save_settings()
+                self.pack = base
+                self.edits = mr_ui.load_project(mr_assets.CACHE, base) or self.edits
+                self.fill_packs()
+                others = self._same_pictures(base, set(edits))
+                msg = f'Pack « {name} » créé et activé ({len(edits)} image(s)). Lance le jeu pour le voir.'
+                if others:
+                    msg += '\nCes mods changent aussi certaines de ces images, le jeu n\'en gardera qu\'un : ' + ', '.join(others)
+                self.status(msg, OK)
+                self.app.write(f'Créateur d\'interface : {os.path.basename(out)}')
+                m = self.app.manager
+                if m is not None:
+                    m.changed = True
+                    m.scan(force=True)
+            self.app.ui(done)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _same_pictures(self, base, paths):
+        m = self.app.manager
+        if m is None:
+            return []
+        return [self.app.mod_label(o.base) for o in m.entries.values()
+                if o.base != base and o.enabled and paths & set(o.paths)]
 
 
 class SoundEditor(tk.Toplevel):
