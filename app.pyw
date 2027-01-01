@@ -1761,6 +1761,7 @@ class ModsManager(tk.Frame):
         self.show_colors = set()
         self.only_fav = False
         self.tag_filter = None
+        self.skin_filter = {}        # hero -> the one skin whose outfits are shown
         self.stars, self.pics, self.opt_rows = {}, {}, {}
         self.name_lbls, self.hero_grids = [], {}
         self._sig = None
@@ -1969,7 +1970,8 @@ class ModsManager(tk.Frame):
                    if (not q or q in (self.outfit_name(o) + ' ' + o.key + ' ' + hero_words(o) + ' '
                                       + ' '.join(self.tags_of(o.key))).lower())
                    and (not self.only_fav or o.key in favs) and self._tag_ok(o.key)]
-            lst.sort(key=lambda o: o.key not in favs)          # favourites first (stable: original order kept)
+            # the game's own skins (and their colour outfits) first, then favourites (stable: original order kept)
+            lst.sort(key=lambda o: 0 if (o.wear is None or o.recolor) else 1 + (o.key not in favs))
             no_skin = off.get(hero, [])
             if (self.only_fav or self.tag_filter) and not lst and not no_skin:
                 continue
@@ -1979,6 +1981,7 @@ class ModsManager(tk.Frame):
                 continue
             shown += 1
             y = self._draw_hero_head(hero, lst, y + int(14 * s), W, bool(no_skin)) + int(8 * s)
+            y, lst = self._skin_chips(hero, lst, y, W)
             for title, part in self._by_form(hero, lst):
                 if title:
                     t = ink.text(0, y + int(4 * s), f'{title}  ({len(part)})', (FONT_TITLE, 11), GOLD)
@@ -2031,7 +2034,12 @@ class ModsManager(tk.Frame):
         if not forms:
             return [('', lst)]
         parts = [(forms[0].upper(), 0), (forms[1].upper(), 1), ('LES DEUX FORMES', None)]
-        return [(t, part) for t, f in parts if (part := [o for o in lst if mr_manage.form_of(o) == f])]
+        base = [o for o in lst if o.wear is None or o.recolor]      # the game's skins: always first, on the left
+        rest = [o for o in lst if not (o.wear is None or o.recolor)]
+        out = [(t, part) for t, f in parts if (part := [o for o in rest if mr_manage.form_of(o) == f])]
+        if base:
+            out = [(out[0][0], base + out[0][1])] + out[1:] if out else [('', base)]
+        return out
 
     def _draw_hero_head(self, hero, lst, y, W, recolors=False):
         ink, s = self.ink, self.app.scale
@@ -2053,6 +2061,38 @@ class ModsManager(tk.Frame):
                    tip='Coche les skins que tu possèdes : un mod avec un modèle 3D fait pour un skin que tu n\'as pas sera mis '
                        'sur ton skin automatiquement')
         return y + ph
+
+    def _skin_chips(self, hero, lst, y, W):
+        """A row of chips to show only the outfits worn on one skin; returns the new y and the outfits to draw."""
+        ink, s = self.ink, self.app.scale
+        skins = list(dict.fromkeys(o.skin for o in lst))
+        cur = self.skin_filter.get(hero)
+        if cur not in skins:
+            self.skin_filter.pop(hero, None)
+            cur = None
+        if len(skins) < 2:
+            return y, lst
+        x, h = 0, int(24 * s)
+        for sk in [None] + skins:
+            n = len(lst) if sk is None else sum(o.skin == sk for o in lst)
+            label = f'Tous les skins  {n}' if sk is None else f'{self.app.skin_label(sk)}  {n}'
+            on = sk == cur
+            if x and x + ink.font((FONT, 9, 'bold')).measure(label) + int(20 * s) > W:
+                x, y = 0, y + h + int(6 * s)
+            tx = ink.text(x + int(10 * s), y + h / 2, label, (FONT, 9, 'bold'), BG if on else MUTED, anchor='w')
+            r = ink.round(x, y, self.list.canvas.bbox(tx)[2] + int(10 * s), y + h, 9, TEXT if on else CARD, LINE)
+            self.list.canvas.tag_raise(tx, r)
+
+            def pick(e, sk=sk):
+                if sk is None:
+                    self.skin_filter.pop(hero, None)
+                else:
+                    self.skin_filter[hero] = sk
+                self.fill()
+            ink.bind([r, tx], click=pick, tip='Voir seulement les tenues portées sur ce skin' if sk else 'Voir toutes les tenues')
+            x = self.list.canvas.bbox(r)[2] + int(6 * s)
+        y += h + int(10 * s)
+        return y, [o for o in lst if cur is None or o.skin == cur]
 
     def _draw_outfit(self, o, x, y, cw):
         """One outfit card; returns (background item, height)."""
