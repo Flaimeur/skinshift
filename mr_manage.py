@@ -11,6 +11,7 @@ import shutil
 import re
 import struct
 import subprocess
+import time
 from dataclasses import dataclass, field
 
 import mr_core as core
@@ -996,6 +997,68 @@ def move_to_owned(retoc, paks: str, game, e: Entry, targets: list[str], log=prin
         ext = os.path.splitext(f)[1]
         shutil.copy2(f, os.path.join(mods, name + ('.bak_repak' if ext == '.pak' else ext)))
     return name
+
+
+def game_skin_base(skin: str) -> str:
+    """Name of the mod holding a game skin's own 3D model, made to wear that skin on an owned one."""
+    return f'SkinShift_Skin_{skin}_9999999_P'
+
+
+def wear_game_skin(retoc, paks: str, game, hero: str, skin: str, targets: list[str], log=print,
+                   mods: str | None = None) -> str:
+    """Wear a game skin the player does not own on one they own: its 3D model, taken from the game files,
+    becomes a mod (kept switched off: SKIN_<skin>) and a copy of it goes onto the first owned skin it maps onto
+    (installed switched off, like any move). Recolours made for that skin then apply to the copy.
+    Returns the copy's base name."""
+    mods = mods or os.path.join(paks, '~mods')
+    meshes = game.skin_meshes(hero, skin)
+    if not meshes:
+        raise core.RetargetError(f'le skin {skin} n\'a pas de modèle 3D à lui dans le jeu (il reprend celui d\'un autre)')
+    base = game_skin_base(skin)
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    work = os.path.join(core._work_root(paks), 'skin_' + stamp)
+    try:
+        log(f'Modèle 3D du skin {skin} : {len(meshes)} pièce(s) prise(s) dans le jeu…')
+        inp = os.path.join(work, 'in'); core._hardlink_game(paks, inp, lambda *a: None)
+        leg = os.path.join(work, 'legacy')
+        retoc.run('to-legacy', '--no-shaders', '--version', core.UE_VERSION,
+                  *sum((['--filter', m.path] for m in meshes), []), inp, leg)
+        missing = [m.name for m in meshes if not os.path.exists(os.path.join(leg, m.path))]
+        if missing:
+            raise core.RetargetError('pièces non extraites du jeu : ' + ', '.join(missing))
+        pack = os.path.join(work, 'pack'); os.makedirs(pack)
+        utoc = os.path.join(pack, base + '.utoc')
+        retoc.run('to-zen', '--version', core.UE_VERSION, leg, utoc)
+        shutil.copyfile(core.STANDARD_PAK, os.path.join(pack, base + '.pak'))
+        mod = core.scan_mod(retoc, utoc)
+        best = None
+        for t in targets:
+            if t == skin:
+                continue
+            pairs, problems = core.plan_mapping(mod, game, t)
+            if pairs and not problems:
+                best = (t, pairs)
+                break
+            if pairs and best is None:
+                best = (t, pairs)
+        if best is None:
+            raise core.RetargetError('aucun de tes skins n\'a les mêmes pièces que ce skin')
+        target, pairs = best
+        if len(pairs) < len(mod.meshes):
+            left = sorted({m.name for m in mod.meshes} - {s.name for s, _ in pairs})
+            log(f'  ATTENTION : pièces sans équivalent sur le skin {target}, non déplacées : {", ".join(left)}')
+        r = core.run(retoc, paks, mod, pairs, install=False, log=log, out_root=os.path.join(work, 'out'))
+        os.makedirs(mods, exist_ok=True)
+        for ext in ('.utoc', '.ucas', '.pak'):       # the skin's own model: kept off, the copy relies on its name only
+            shutil.copy2(os.path.join(pack, base + ext), os.path.join(mods, base + ('.bak_repak' if ext == '.pak' else ext)))
+        name = core.output_name(mod, target)
+        for f in r.files:
+            ext = os.path.splitext(f)[1]
+            shutil.copy2(f, os.path.join(mods, name + ('.bak_repak' if ext == '.pak' else ext)))
+        return name
+    finally:
+        if not os.environ.get('MR_KEEP_WORK'):
+            shutil.rmtree(work, ignore_errors=True)
 
 
 # ----------------------------------------------------------------------------------------- importing mods

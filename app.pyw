@@ -1997,9 +1997,10 @@ class ModsManager(tk.Frame):
                 y = self._draw_extras(ex, y, W) + int(6 * s)
             if no_skin:
                 y = self._draw_leftovers('RECOLORATIONS DE SKINS QUE TU N\'AS PAS COCHÉS', 'Sans effet pour toi : elles changent '
-                                         'seulement les couleurs de leur skin et ne peuvent pas aller sur un autre. Si tu as le '
-                                         'skin, coche-le avec « Mes skins ».', no_skin,
+                                         'seulement les couleurs de leur skin. Si tu as le skin, coche-le avec « Mes skins ». '
+                                         'Sinon, « Porter le skin … sur le mien » met le modèle de ce skin sur un des tiens.', no_skin,
                                          lambda a: f'pour le skin : {self.app.skin_label(mr_manage.main_skin(a))}', y, W) + int(6 * s)
+                y = self._draw_wear_skin_buttons(hero, no_skin, y, W)
         lost = {a.base: name for a, name in orphans}
         rows = sorted((a for a, _ in orphans if listed(a)), key=by_name)
         if rows:
@@ -2060,6 +2061,13 @@ class ModsManager(tk.Frame):
                    lambda e, h=hero: self.owned_dialog(h), bg=BG,
                    tip='Coche les skins que tu possèdes : un mod avec un modèle 3D fait pour un skin que tu n\'as pas sera mis '
                        'sur ton skin automatiquement')
+        others = self._game_skins_to_wear(hero)
+        if others:
+            gw = int(150 * s)
+            ink.button(W - bw - gw - int(8 * s), y + (ph - 30) / 2, gw, 30, '⇄  Skin du jeu',
+                       lambda e, h=hero: self._game_skin_menu(h, e), bg=BG,
+                       tip='Mettre sur ton skin un skin du jeu que tu n\'as pas (son modèle 3D, pris dans les fichiers du jeu). '
+                           'Rien n\'est acheté ni débloqué : seul ton écran change.')
         return y + ph
 
     def _skin_chips(self, hero, lst, y, W):
@@ -2657,6 +2665,82 @@ class ModsManager(tk.Frame):
             cy = self._draw_option(12, cy, W - 24, a, items, f'{name}  —  {detail(a)}', trash=True, link=True)
         c.coords(bg, 0, top, W, cy + 6)
         return cy + 6
+
+    def _draw_wear_skin_buttons(self, hero, items, y, W):
+        """Under recolours of skins the player lacks: one button per skin to wear that skin's model on an owned one."""
+        ink, s = self.ink, self.app.scale
+        game = self.app.game
+        skins = [sk for sk in dict.fromkeys(mr_manage.main_skin(a) for a in items)
+                 if sk and game is not None and game.skin_meshes(hero, sk)]
+        bh = 34
+        for sk in skins:
+            label = self.app.skin_label(sk)
+            key = 'skin:' + sk
+            if key in self.moving:
+                ink.text(0, y + bh / 2, f'« {label} » : mise sur ton skin…', (FONT, 9, 'bold'), GOLD, anchor='w')
+            else:
+                txt = f'⇄  Porter le skin « {label} » sur le mien'
+                w = ink.font((FONT, 9, 'bold')).measure(txt) + int(40 * s)
+                ink.button(0, y, w, bh, txt, lambda e, sk=sk: self.wear_game_skin(hero, sk),
+                           tip='Prend le modèle 3D de ce skin dans les fichiers du jeu et le met sur un skin que tu as : '
+                               'ses recolorations s\'appliquent alors. Rien n\'est acheté ni débloqué : seul ton écran change.')
+            y += bh + int(6 * s)
+        return y + (int(4 * s) if skins else 0)
+
+    def _game_skins_to_wear(self, hero):
+        """Game skins of a hero with a 3D model of their own, that the player neither owns nor already wears."""
+        game = self.app.game
+        if game is None:
+            return []
+        owned = {mr_manage.base_skin(hero)} | set(self.app.settings.get('owned_skins', {}).get(hero, []))
+        done = {b for b in self.entries if b.startswith('SkinShift_Skin_')}
+        return [sk for sk in game.hero_skins(hero)
+                if sk not in owned and not any(b.startswith(mr_manage.game_skin_base(sk)[:-len('_9999999_P')]) for b in done)]
+
+    def _game_skin_menu(self, hero, e):
+        m = tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground='white', bd=0, font=(FONT, 10))
+        m.add_command(label='Mettre sur mon skin :', state='disabled')
+        for sk in self._game_skins_to_wear(hero):
+            m.add_command(label='   ' + self.app.skin_label(sk), command=lambda sk=sk: self.wear_game_skin(hero, sk))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def wear_game_skin(self, hero, skin):
+        app = self.app
+        if self.moving or app.game is None:
+            return
+        owned = [mr_manage.base_skin(hero)] + app.settings.get('owned_skins', {}).get(hero, [])
+        key, label = 'skin:' + skin, app.skin_label(skin)
+        self.moving.add(key)
+        self.fill()
+        app.status_var.set(f'Mise du skin « {label} » sur ton skin…')
+
+        def worker():
+            if mr_manage.game_running():
+                res = (None, 'le jeu est ouvert : ferme-le et réessaie')
+            else:
+                try:
+                    res = (mr_manage.wear_game_skin(app.retoc, app.paks_var.get(), app.game, hero, skin, owned, log=app.write), None)
+                except Exception as ex:
+                    res = (None, str(ex))
+
+            def done():
+                self.moving.discard(key)
+                new, err = res
+                if err:
+                    app.status_var.set(f'« {label} » : pas mis sur ton skin ({err})')
+                    messagebox.showwarning(APP_NAME, f'Le skin « {label} » n\'a pas pu être mis sur ton skin :\n{err}', parent=self)
+                else:
+                    app.settings.setdefault('mod_labels', {}).setdefault(mr_manage.game_skin_base(skin), label)
+                    app.save_settings()
+                    app.status_var.set(f'Le skin « {label} » est prêt sur ton skin : clique sur « Porter », puis choisis ses couleurs')
+                    self.changed = True
+                if self.winfo_exists():
+                    self.scan(force=True)
+            app.ui(done)
+        threading.Thread(target=worker, daemon=True).start()
 
     def _picture(self, path, w, h, waiting=False, blur=False):
         key = ('outfit', path, os.path.getmtime(path) if path and os.path.exists(path) else 0, w, h, waiting, blur)
