@@ -4390,14 +4390,15 @@ class UiEditor(tk.Toplevel):
         self.grid = Scrollable(right)
         self.grid.pack(fill='both', expand=True, padx=16)
         self.gc = self.grid.canvas
-        self.grid.inner.configure(height=1)
-        self.gc.bind('<Configure>', lambda e: (self.gc.itemconfigure(self.grid.win, width=e.width), self.draw_grid()), add='+')
+        self.gc.delete(self.grid.win)       # the thumbnails are drawn on the canvas itself: an embedded frame would hide them
+        self.gc.bind('<Configure>', lambda e: self.draw_grid(), add='+')
 
         det = tk.Frame(right, bg=PANEL)
         det.pack(fill='x', padx=16, pady=(10, 14))
-        self.prev_orig = tk.Label(det, bg='#101218', width=int(200 * s), height=int(200 * s))
+        self._blank = tk.PhotoImage(width=int(200 * s), height=int(200 * s))   # keeps the previews at a size in pixels
+        self.prev_orig = tk.Label(det, bg='#101218', image=self._blank, compound='center', font=(FONT, 9), bd=0)
         self.prev_orig.pack(side='left')
-        self.prev_mine = tk.Label(det, bg='#101218', width=int(200 * s), height=int(200 * s))
+        self.prev_mine = tk.Label(det, bg='#101218', image=self._blank, compound='center', font=(FONT, 9), bd=0)
         self.prev_mine.pack(side='left', padx=10)
         col = tk.Frame(det, bg=PANEL)
         col.pack(side='left', fill='both', expand=True)
@@ -4578,7 +4579,7 @@ class UiEditor(tk.Toplevel):
             c.tag_bind(f'c{i}', '<Button-1>', lambda e, p=p: self.select(p))
             c.tag_bind(f'c{i}', '<Double-1>', lambda e, p=p: (self.select(p), self.replace()))
         rows = -(-len(items) // cols)
-        self.grid.inner.configure(height=max(1, rows * chh + 8))
+        c.configure(scrollregion=(0, 0, W, max(c.winfo_height(), rows * chh + 8)))
         if not items and self.ix:
             c.create_text(W / 2, 60, text='Aucune image ici.', fill=FAINT, font=(FONT, 10), tags='cell')
 
@@ -4597,8 +4598,8 @@ class UiEditor(tk.Toplevel):
             b.set_enabled(bool(p))
         self.undo_btn.set_enabled(bool(e))
         if not p:
-            self.prev_orig.configure(image='', text='')
-            self.prev_mine.configure(image='', text='')
+            self.prev_orig.configure(image=self._blank, text='')
+            self.prev_mine.configure(image=self._blank, text='')
             self.info_lbl.configure(text='Choisis une image dans la grille')
             self.sub_lbl.configure(text='Double-clic : mettre ton image directement.')
             return
@@ -4606,7 +4607,7 @@ class UiEditor(tk.Toplevel):
         self.info_lbl.configure(text=p.rsplit('/', 1)[-1][:-7])
         self.sub_lbl.configure(text=f'{w}×{h} · {fmt[3:] if fmt != "?" else "?"} · {mr_ui.group_of(p)}\n{p[len("Marvel/Content/"):]}')
         ph = self._photo(self._thumb_file(p), size)
-        self.prev_orig.configure(image=ph or '', text='' if ph else 'original…', fg=FAINT, compound='center')
+        self.prev_orig.configure(image=ph or self._blank, text='' if ph else 'original…', fg=FAINT)
         self.prev_orig.image = ph
         if e:
             self.mode_var.set(e['mode'])
@@ -4618,10 +4619,10 @@ class UiEditor(tk.Toplevel):
                 ph2 = ImageTk.PhotoImage(bg)
             except Exception:
                 ph2 = None
-            self.prev_mine.configure(image=ph2 or '', text='' if ph2 else 'image illisible', fg=WARN, compound='center')
+            self.prev_mine.configure(image=ph2 or self._blank, text='' if ph2 else 'image illisible', fg=WARN)
             self.prev_mine.image = ph2
         else:
-            self.prev_mine.configure(image='', text='ton image ici', fg=FAINT, compound='center')
+            self.prev_mine.configure(image=self._blank, text='ton image ici', fg=FAINT)
             self.prev_mine.image = None
 
     def replace(self):
